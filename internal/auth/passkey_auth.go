@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"strings"
@@ -34,9 +35,6 @@ import (
 const (
 	// ceremonyTTL bounds how long a passkey prompt may take.
 	ceremonyTTL = 5 * time.Minute
-	// stepUpTTL is how long a confirmed e-mail code lets the account page add
-	// and remove passkeys.
-	stepUpTTL = 5 * time.Minute
 	// fallbackTTL is how long the magic word keeps e-mail sign-in open.
 	fallbackTTL = 10 * time.Minute
 	// maxPending caps unfinished ceremonies, which anyone can start.
@@ -44,7 +42,7 @@ const (
 
 	fallbackCookie = "wvfb"
 	// passkeyDenied is all a failed passkey sign-in is told, whatever failed.
-	passkeyDenied = "登录失败，无权限"
+	passkeyDenied = "登录失败：您没有权限登录，请检查确认 Passkey 状态。"
 )
 
 var errPasskeyUnavailable = errors.New("Passkey 仅在子域名模式下可用：登录页需要一个不与任何被代理站点共用的源")
@@ -362,23 +360,11 @@ func (m *Manager) requireSessionAPI(next func(http.ResponseWriter, *http.Request
 	}
 }
 
-// stepUpLeft is how long this session may still add and remove passkeys.
-func (m *Manager) stepUpLeft(s *Session) time.Duration {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	left := m.stepUps[s.token].Sub(m.now())
-	if left < 0 {
-		return 0
-	}
-	return left
-}
-
 func (m *Manager) passkeyState(s *Session) map[string]any {
 	out := map[string]any{
 		"ok":        true,
 		"available": m.passkeysAvailable(),
 		"passkeys":  m.passkeys.list(s.Email),
-		"verified":  int(m.stepUpLeft(s).Seconds()),
 	}
 	if !m.passkeysAvailable() {
 		out["reason"] = errPasskeyUnavailable.Error()
@@ -390,25 +376,51 @@ func (m *Manager) handleListPasskeys(w http.ResponseWriter, r *http.Request, s *
 	writeJSON(w, http.StatusOK, m.passkeyState(s))
 }
 
-// stepUpKey keeps codes for changing passkeys apart from sign-in codes: one
-// cannot stand in for the other, and the mail says which it is for.
-func stepUpKey(email string) string { return "passkey:" + email }
+// ---------------------------------------------- changing passkeys -----------
+//
+// Every addition and every removal is confirmed by an e-mail code of its own.
+// The code is bound, when it is sent, to the one change it confirms — adding a
+// passkey, or removing that particular one — and the mail names that change. It
+// is spent by the change, so a confirmed session holds no lasting permission:
+// the next change needs the next code.
 
-const stepUpMailSubject = "Passkey 变更验证码 / Passkey change verification code"
+// changeKey keeps codes for changing passkeys apart from sign-in codes: one
+// cannot stand in for the other.
+func changeKey(email string) string { return "passkey:" + email }
 
-const stepUpMailBody = `你正在为账号 {{.Email}} 新增或删除 Passkey。
+const (
+	actionAdd    = "add"
+	actionDelete = "delete:"
+)
 
-验证码：{{.Code}}
+const changeMailSubject = "Passkey 变更验证码 / Passkey change verification code"
 
-有效期 {{.Minutes}} 分钟，请勿向任何人转发。
+func changeMailBody(email, what, code string, minutes int) string {
+	return fmt.Sprintf(`你正在为账号 %[1]s %[2]s。
+
+验证码：%[3]s
+
+这个验证码只能用于这一次操作，有效期 %[4]d 分钟，请勿向任何人转发。
 如果这不是你本人的操作，说明有人正在使用你的账号，请立即联系管理员。
 
-Someone signed in as {{.Email}} is adding or removing a passkey.
-The verification code is {{.Code}}. It expires in {{.Minutes}} minutes.
+Someone signed in as %[1]s asked to change its passkeys (%[2]s).
+The verification code is %[3]s. It confirms this one change and expires in %[4]d minutes.
 If this was not you, contact your administrator now.
-`
+`, email, what, code, minutes)
+}
 
-func (m *Manager) handleStepUpCode(w http.ResponseWriter, r *http.Request, s *Session) {
+type changeCodeRequest struct {
+	Action string `json:"action"`
+	ID     string `json:"id"`
+	Note   string `json:"note"`
+}
+
+func (m *Manager) handleChangeCode(w http.ResponseWriter, r *http.Request, s *Session) {
+	var req changeCodeRequest
+	if err := decodeBody(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求格式不正确"})
+		return
+	}
 	if !m.passkeysAvailable() {
 		writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": errPasskeyUnavailable.Error()})
 		return
@@ -417,10 +429,46 @@ func (m *Manager) handleStepUpCode(w http.ResponseWriter, r *http.Request, s *Se
 		writeJSON(w, http.StatusTooManyRequests, map[string]any{"ok": false, "error": "请求过于频繁，请稍后再试"})
 		return
 	}
-	key := stepUpKey(s.Email)
+
+	var action, what string
+	switch req.Action {
+	case "add":
+		note, err := cleanNote(req.Note)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		action, what = actionAdd, "新增 Passkey"
+		if note != "" {
+			what += "「" + note + "」"
+		}
+	case "delete":
+		found := false
+		for _, p := range m.passkeys.list(s.Email) {
+			if p.ID == req.ID {
+				found = true
+				what = "删除 Passkey"
+				if p.Note != "" {
+					what += "「" + p.Note + "」"
+				}
+			}
+		}
+		if !found {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": errUnknownPasskey.Error()})
+			return
+		}
+		action = actionDelete + req.ID
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求格式不正确"})
+		return
+	}
+
+	key := changeKey(s.Email)
 	now := m.now()
 	m.mu.Lock()
-	if c, ok := m.codes[key]; ok && now.Sub(c.sentAt) < m.opts.ResendInterval {
+	// The same change asked for again within the resend interval gets the code
+	// already on its way; asking for a different change replaces it.
+	if c, ok := m.codes[key]; ok && c.action == action && now.Sub(c.sentAt) < m.opts.ResendInterval {
 		wait := int((m.opts.ResendInterval - now.Sub(c.sentAt)).Seconds())
 		m.mu.Unlock()
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "resend_after": wait})
@@ -433,14 +481,11 @@ func (m *Manager) handleStepUpCode(w http.ResponseWriter, r *http.Request, s *Se
 		return
 	}
 	m.mu.Lock()
-	m.codes[key] = &codeState{hash: hashCode(key, code), expires: now.Add(m.opts.CodeTTL), sentAt: now}
+	m.codes[key] = &codeState{hash: hashCode(key, code), expires: now.Add(m.opts.CodeTTL), sentAt: now, action: action}
 	m.mu.Unlock()
+	body := changeMailBody(s.Email, what, code, int(m.opts.CodeTTL.Minutes()))
 	go func() {
-		body, err := renderMailBody(stepUpMailBody, s.Email, code, int(m.opts.CodeTTL.Minutes()))
-		if err == nil {
-			err = m.opts.Mailer.Send(s.Email, stepUpMailSubject, body)
-		}
-		if err != nil {
+		if err := m.opts.Mailer.Send(s.Email, changeMailSubject, body); err != nil {
 			m.log.Printf("auth: sending passkey change code to %s: %v", s.Email, err)
 		}
 	}()
@@ -450,70 +495,59 @@ func (m *Manager) handleStepUpCode(w http.ResponseWriter, r *http.Request, s *Se
 	})
 }
 
-type stepUpVerifyRequest struct {
-	Code string `json:"code"`
-}
-
-func (m *Manager) handleStepUpVerify(w http.ResponseWriter, r *http.Request, s *Session) {
-	var req stepUpVerifyRequest
-	if err := decodeBody(r, &req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求格式不正确"})
-		return
-	}
-	if m.rateLimited(m.clientIP(r)) {
-		writeJSON(w, http.StatusTooManyRequests, map[string]any{"ok": false, "error": "请求过于频繁，请稍后再试"})
-		return
-	}
-	key := stepUpKey(s.Email)
+// spendChangeCode checks a code against the change it was sent for and, if it
+// matches, spends it. It writes the refusal itself and reports whether the
+// change may go ahead.
+func (m *Manager) spendChangeCode(w http.ResponseWriter, s *Session, action, code string) bool {
+	key := changeKey(s.Email)
 	now := m.now()
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	c, ok := m.codes[key]
 	switch {
 	case !ok || now.After(c.expires):
 		delete(m.codes, key)
-		m.mu.Unlock()
-		writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "验证码不正确或已过期"})
-		return
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "验证码不正确或已过期，请重新获取"})
+		return false
+	case c.action != action:
+		// A code for another change confirms nothing here.
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "这个验证码不是为本次操作发送的，请重新获取"})
+		return false
 	case c.attempts >= m.opts.MaxAttempts:
 		delete(m.codes, key)
-		m.mu.Unlock()
 		writeJSON(w, http.StatusTooManyRequests, map[string]any{"ok": false, "error": "尝试次数过多，请重新获取验证码"})
-		return
+		return false
 	}
-	got := hashCode(key, strings.TrimSpace(req.Code))
+	got := hashCode(key, strings.TrimSpace(code))
 	if subtle.ConstantTimeCompare(c.hash[:], got[:]) != 1 {
 		c.attempts++
-		m.mu.Unlock()
-		writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "验证码不正确或已过期"})
-		return
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "验证码不正确或已过期，请重新获取"})
+		return false
 	}
 	delete(m.codes, key)
-	m.stepUps[s.token] = now.Add(stepUpTTL)
-	m.mu.Unlock()
-	m.log.Printf("auth: %s confirmed an e-mail code to change passkeys", s.Email)
-	writeJSON(w, http.StatusOK, m.passkeyState(s))
-}
-
-// requireStepUp refuses a passkey change the e-mail code has not cleared.
-func (m *Manager) requireStepUp(w http.ResponseWriter, s *Session) bool {
-	if !m.passkeysAvailable() {
-		writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": errPasskeyUnavailable.Error()})
-		return false
-	}
-	if m.stepUpLeft(s) <= 0 {
-		writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "请先完成邮箱验证", "need_verify": true})
-		return false
-	}
 	return true
 }
 
+type registerBeginRequest struct {
+	Code string `json:"code"`
+}
+
+// handleRegisterBegin spends the code for adding a passkey and starts the
+// ceremony. The ceremony is the only thing the code buys: it is one-shot, and
+// abandoning it — closing the prompt — means asking for a new code.
 func (m *Manager) handleRegisterBegin(w http.ResponseWriter, r *http.Request, s *Session) {
-	if !m.requireStepUp(w, s) {
+	var req registerBeginRequest
+	if err := decodeBody(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求格式不正确"})
 		return
 	}
 	rp, err := m.relyingParty(r)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	if m.rateLimited(m.clientIP(r)) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"ok": false, "error": "请求过于频繁，请稍后再试"})
 		return
 	}
 	user, err := m.passkeys.user(s.Email)
@@ -523,6 +557,9 @@ func (m *Manager) handleRegisterBegin(w http.ResponseWriter, r *http.Request, s 
 	}
 	if len(user.creds) >= maxPasskeysPerUser {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": errTooManyPasskeys.Error()})
+		return
+	}
+	if !m.spendChangeCode(w, s, actionAdd, req.Code) {
 		return
 	}
 	creation, session, err := rp.BeginRegistration(user,
@@ -557,21 +594,18 @@ func (m *Manager) handleRegisterFinish(w http.ResponseWriter, r *http.Request, s
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求格式不正确"})
 		return
 	}
-	if !m.requireStepUp(w, s) {
+	now := m.now()
+	m.mu.Lock()
+	c, ok := m.registrations[s.token]
+	delete(m.registrations, s.token) // one finish per confirmed code
+	m.mu.Unlock()
+	if !ok || now.After(c.expires) || c.email != s.Email {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "添加已超时或未经验证，请重新获取验证码"})
 		return
 	}
 	note, err := cleanNote(req.Note)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
-		return
-	}
-	now := m.now()
-	m.mu.Lock()
-	c, ok := m.registrations[s.token]
-	delete(m.registrations, s.token)
-	m.mu.Unlock()
-	if !ok || now.After(c.expires) || c.email != s.Email {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "添加已超时，请重新开始"})
 		return
 	}
 	rp, err := m.relyingParty(r)
@@ -607,15 +641,26 @@ func (m *Manager) handleRegisterFinish(w http.ResponseWriter, r *http.Request, s
 type passkeyIDRequest struct {
 	ID   string `json:"id"`
 	Note string `json:"note"`
+	Code string `json:"code"`
 }
 
+// handleDeletePasskey spends the code sent for removing this passkey, and
+// removes it, in one step.
 func (m *Manager) handleDeletePasskey(w http.ResponseWriter, r *http.Request, s *Session) {
 	var req passkeyIDRequest
 	if err := decodeBody(r, &req); err != nil || req.ID == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求格式不正确"})
 		return
 	}
-	if !m.requireStepUp(w, s) {
+	if !m.passkeysAvailable() {
+		writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": errPasskeyUnavailable.Error()})
+		return
+	}
+	if m.rateLimited(m.clientIP(r)) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"ok": false, "error": "请求过于频繁，请稍后再试"})
+		return
+	}
+	if !m.spendChangeCode(w, s, actionDelete+req.ID, req.Code) {
 		return
 	}
 	if err := m.passkeys.remove(s.Email, req.ID); err != nil {

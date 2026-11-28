@@ -236,23 +236,28 @@ func (rig *passkeyRig) signInByCode(t *testing.T, c *http.Client, local string) 
 	}
 }
 
-// addPasskey goes through the account page: e-mail code first, then the
-// authenticator.
+// changeCode asks for a code bound to one change and returns it from the mail.
+func (rig *passkeyRig) changeCode(t *testing.T, c *http.Client, body map[string]string, mentions string) string {
+	t.Helper()
+	if status, out := rig.call(t, c, "POST", "/account/api/code", body); status != http.StatusOK {
+		t.Fatalf("asking for a change code: %d %v", status, out)
+	}
+	sent := rig.mail(t)
+	if !strings.Contains(sent[1], "Passkey") || !strings.Contains(sent[2], mentions) {
+		t.Errorf("the change code mail does not name the change %q: %s", mentions, sent[2])
+	}
+	return codeRe.FindStringSubmatch(sent[2])[1]
+}
+
+// addPasskey goes through the account page: a code for this addition first,
+// then the authenticator.
 func (rig *passkeyRig) addPasskey(t *testing.T, c *http.Client, a *softAuthenticator, note string) map[string]any {
 	t.Helper()
-	if status, out := rig.call(t, c, "POST", "/account/api/passkeys/begin", map[string]any{}); status != http.StatusForbidden || out["need_verify"] != true {
-		t.Fatalf("adding a passkey without the e-mail code: %d %v", status, out)
+	if status, out := rig.call(t, c, "POST", "/account/api/passkeys/begin", map[string]string{"code": ""}); status != http.StatusUnauthorized {
+		t.Fatalf("adding a passkey without a code: %d %v", status, out)
 	}
-	rig.call(t, c, "POST", "/account/api/code", map[string]any{})
-	sent := rig.mail(t)
-	if !strings.Contains(sent[1], "Passkey") || !strings.Contains(sent[2], "新增或删除 Passkey") {
-		t.Errorf("the change code does not say what it is for: %q", sent[1])
-	}
-	code := codeRe.FindStringSubmatch(sent[2])
-	if status, out := rig.call(t, c, "POST", "/account/api/verify", map[string]string{"code": code[1]}); status != http.StatusOK || out["verified"].(float64) <= 0 {
-		t.Fatalf("confirming the change code: %d %v", status, out)
-	}
-	status, begin := rig.call(t, c, "POST", "/account/api/passkeys/begin", map[string]any{})
+	code := rig.changeCode(t, c, map[string]string{"action": "add", "note": note}, "新增 Passkey")
+	status, begin := rig.call(t, c, "POST", "/account/api/passkeys/begin", map[string]string{"code": code})
 	if status != http.StatusOK {
 		t.Fatalf("begin: %d %v", status, begin)
 	}
@@ -316,7 +321,8 @@ func TestPasskeyRegistrationAndSignIn(t *testing.T) {
 	}
 
 	// The same authenticator cannot be added twice.
-	status, begin := rig.call(t, alice, "POST", "/account/api/passkeys/begin", map[string]any{})
+	code := rig.changeCode(t, alice, map[string]string{"action": "add"}, "新增 Passkey")
+	status, begin := rig.call(t, alice, "POST", "/account/api/passkeys/begin", map[string]string{"code": code})
 	excluded := begin["options"].(map[string]any)["publicKey"].(map[string]any)["excludeCredentials"].([]any)
 	if status != http.StatusOK || len(excluded) != 1 {
 		t.Errorf("the existing passkey is not excluded: %d %v", status, excluded)
@@ -485,16 +491,50 @@ func TestChangeCodesAreNotSignInCodes(t *testing.T) {
 	alice := newClient()
 	rig.signInByCode(t, alice, "alice")
 
-	rig.call(t, alice, "POST", "/account/api/code", map[string]any{})
-	change := codeRe.FindStringSubmatch(rig.mail(t)[2])[1]
+	change := rig.changeCode(t, alice, map[string]string{"action": "add"}, "新增 Passkey")
 	if status, _ := rig.call(t, newClient(), "POST", "/auth/verify", map[string]string{"email": "alice", "code": change}); status == http.StatusOK {
 		t.Error("a passkey change code signed in")
 	}
 
 	rig.call(t, newClient(), "POST", "/auth/code", map[string]string{"email": "alice"})
 	login := codeRe.FindStringSubmatch(rig.mail(t)[2])[1]
-	if status, _ := rig.call(t, alice, "POST", "/account/api/verify", map[string]string{"code": login}); status == http.StatusOK {
-		t.Error("a sign-in code cleared a passkey change")
+	if status, _ := rig.call(t, alice, "POST", "/account/api/passkeys/begin", map[string]string{"code": login}); status == http.StatusOK {
+		t.Error("a sign-in code cleared adding a passkey")
+	}
+}
+
+// Every addition and every removal takes a code of its own: confirming one
+// change leaves no permission behind for the next.
+func TestEveryChangeNeedsItsOwnCode(t *testing.T) {
+	rig := newPasskeyRig(t)
+	alice := newClient()
+	rig.signInByCode(t, alice, "alice")
+	rig.addPasskey(t, alice, newSoftAuthenticator(t), "phone")
+
+	// The code that added the first passkey is spent.
+	code := rig.changeCode(t, alice, map[string]string{"action": "add"}, "新增 Passkey")
+	if status, _ := rig.call(t, alice, "POST", "/account/api/passkeys/begin", map[string]string{"code": code}); status != http.StatusOK {
+		t.Fatal("a fresh code did not start an addition")
+	}
+	if status, _ := rig.call(t, alice, "POST", "/account/api/passkeys/begin", map[string]string{"code": code}); status != http.StatusUnauthorized {
+		t.Errorf("a code started a second addition: %d", status)
+	}
+
+	// An addition abandoned at the prompt cannot be finished later by anyone,
+	// and finishing needs a begun addition at all.
+	rig.call(t, alice, "POST", "/account/api/passkeys/finish", map[string]any{"credential": map[string]any{}, "note": ""})
+	if status, out := rig.call(t, alice, "POST", "/account/api/passkeys/finish", map[string]any{"credential": map[string]any{}, "note": ""}); status != http.StatusBadRequest ||
+		!strings.Contains(out["error"].(string), "重新获取验证码") {
+		t.Errorf("finish without a confirmed addition: %d %v", status, out)
+	}
+
+	// No session state stands in for a code: right after a confirmed change,
+	// the next one is still refused without its own.
+	rig.addPasskey(t, alice, newSoftAuthenticator(t), "laptop")
+	_, state := rig.call(t, alice, "GET", "/account/api/passkeys", nil)
+	id := state["passkeys"].([]any)[0].(map[string]any)["id"].(string)
+	if status, _ := rig.call(t, alice, "POST", "/account/api/passkeys/delete", map[string]string{"id": id, "code": ""}); status != http.StatusUnauthorized {
+		t.Errorf("a removal went through without a code: %d", status)
 	}
 }
 
@@ -502,36 +542,51 @@ func TestDeletingAPasskeyNeedsTheCodeAndRestoresEmail(t *testing.T) {
 	rig := newPasskeyRig(t)
 	alice := newClient()
 	rig.signInByCode(t, alice, "alice")
-	done := rig.addPasskey(t, alice, newSoftAuthenticator(t), "phone")
-	id := done["passkeys"].([]any)[0].(map[string]any)["id"].(string)
+	rig.addPasskey(t, alice, newSoftAuthenticator(t), "phone")
+	done := rig.addPasskey(t, alice, newSoftAuthenticator(t), "YubiKey")
+	ids := map[string]string{}
+	for _, p := range done["passkeys"].([]any) {
+		ids[p.(map[string]any)["note"].(string)] = p.(map[string]any)["id"].(string)
+	}
+	phone, key := ids["phone"], ids["YubiKey"]
 
-	// Renaming changes a label and needs no code…
-	if status, out := rig.call(t, alice, "POST", "/account/api/passkeys/rename", map[string]string{"id": id, "note": "旧手机"}); status != http.StatusOK ||
-		out["passkeys"].([]any)[0].(map[string]any)["note"] != "旧手机" {
+	// Renaming changes a label and needs no code.
+	if status, out := rig.call(t, alice, "POST", "/account/api/passkeys/rename", map[string]string{"id": phone, "note": "旧手机"}); status != http.StatusOK {
 		t.Errorf("rename: %d %v", status, out)
 	}
-	if status, _ := rig.call(t, alice, "POST", "/account/api/passkeys/rename", map[string]string{"id": id, "note": strings.Repeat("长", 41)}); status != http.StatusBadRequest {
+	if status, _ := rig.call(t, alice, "POST", "/account/api/passkeys/rename", map[string]string{"id": phone, "note": strings.Repeat("长", 41)}); status != http.StatusBadRequest {
 		t.Errorf("an over-long note was accepted: %d", status)
 	}
 
-	// …deleting does, once the confirmed code has run out.
-	rig.m.mu.Lock()
-	for tok := range rig.m.stepUps {
-		rig.m.stepUps[tok] = time.Now().Add(-time.Second)
-	}
-	rig.m.mu.Unlock()
-	if status, out := rig.call(t, alice, "POST", "/account/api/passkeys/delete", map[string]string{"id": id}); status != http.StatusForbidden || out["need_verify"] != true {
-		t.Fatalf("delete without the code: %d %v", status, out)
-	}
-	rig.call(t, alice, "POST", "/account/api/code", map[string]any{})
-	code := codeRe.FindStringSubmatch(rig.mail(t)[2])[1]
-	rig.call(t, alice, "POST", "/account/api/verify", map[string]string{"code": code})
-	if status, out := rig.call(t, alice, "POST", "/account/api/passkeys/delete", map[string]string{"id": id}); status != http.StatusOK || len(out["passkeys"].([]any)) != 0 {
-		t.Fatalf("delete: %d %v", status, out)
+	// A code for adding removes nothing.
+	add := rig.changeCode(t, alice, map[string]string{"action": "add"}, "新增 Passkey")
+	if status, out := rig.call(t, alice, "POST", "/account/api/passkeys/delete", map[string]string{"id": phone, "code": add}); status != http.StatusUnauthorized {
+		t.Errorf("an addition code removed a passkey: %d %v", status, out)
 	}
 
-	// With no passkey left, the account signs in by e-mail again.
+	// A code for removing one passkey removes that one and no other, once.
+	code := rig.changeCode(t, alice, map[string]string{"action": "delete", "id": phone}, "删除 Passkey「旧手机」")
+	if status, out := rig.call(t, alice, "POST", "/account/api/passkeys/delete", map[string]string{"id": key, "code": code}); status != http.StatusUnauthorized {
+		t.Errorf("a code for one passkey removed another: %d %v", status, out)
+	}
+	if status, out := rig.call(t, alice, "POST", "/account/api/passkeys/delete", map[string]string{"id": phone, "code": code}); status != http.StatusOK || len(out["passkeys"].([]any)) != 1 {
+		t.Fatalf("delete: %d %v", status, out)
+	}
+	if status, _ := rig.call(t, alice, "POST", "/account/api/passkeys/delete", map[string]string{"id": key, "code": code}); status != http.StatusUnauthorized {
+		t.Errorf("a spent code removed a second passkey: %d", status)
+	}
+
+	// Removing the last one takes its own code, and gives e-mail sign-in back.
+	code = rig.changeCode(t, alice, map[string]string{"action": "delete", "id": key}, "删除 Passkey「YubiKey」")
+	if status, out := rig.call(t, alice, "POST", "/account/api/passkeys/delete", map[string]string{"id": key, "code": code}); status != http.StatusOK || len(out["passkeys"].([]any)) != 0 {
+		t.Fatalf("delete the last: %d %v", status, out)
+	}
 	rig.signInByCode(t, newClient(), "alice")
+
+	// A code cannot be asked for a passkey that is not this account's.
+	if status, _ := rig.call(t, alice, "POST", "/account/api/code", map[string]string{"action": "delete", "id": "AAAA"}); status != http.StatusBadRequest {
+		t.Errorf("a code was sent for a passkey that does not exist: %d", status)
+	}
 }
 
 // Under the path URL modes every proxied page shares the sign-in page's origin,

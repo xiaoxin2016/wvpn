@@ -189,6 +189,9 @@ type codeState struct {
 	expires  time.Time
 	sentAt   time.Time
 	attempts int
+	// action is the one passkey change a change code confirms; empty for
+	// sign-in codes.
+	action string
 }
 
 // Manager owns sessions, pending codes and the HTTP surface for both.
@@ -209,9 +212,6 @@ type Manager struct {
 	logins map[string]*ceremony
 	// registrations are passkeys being added, by session token.
 	registrations map[string]*ceremony
-	// stepUps say until when a session may change its passkeys, having
-	// confirmed an e-mail code.
-	stepUps map[string]time.Time
 	// fallbacks are browsers that reopened e-mail sign-in with the magic
 	// word, by ticket.
 	fallbacks map[string]time.Time
@@ -300,7 +300,6 @@ func New(opts Options) (*Manager, error) {
 		passkeys:      passkeys,
 		logins:        map[string]*ceremony{},
 		registrations: map[string]*ceremony{},
-		stepUps:       map[string]time.Time{},
 		fallbacks:     map[string]time.Time{},
 		tmplAccount:   account,
 		setupOpen:     opts.SetupToken != "" && len(opts.Store.Get().Admins) == 0,
@@ -367,11 +366,6 @@ func (m *Manager) sweep() {
 			delete(m.registrations, tok)
 		}
 	}
-	for tok, until := range m.stepUps {
-		if now.After(until) {
-			delete(m.stepUps, tok)
-		}
-	}
 	for t, until := range m.fallbacks {
 		if now.After(until) {
 			delete(m.fallbacks, t)
@@ -403,8 +397,7 @@ func (m *Manager) Routes(mux *http.ServeMux) {
 	route("/logout", m.handleLogout)
 	route("GET /account", m.handleAccountPage)
 	route("GET /account/api/passkeys", m.requireSessionAPI(m.handleListPasskeys))
-	route("POST /account/api/code", m.requireSessionAPI(m.handleStepUpCode))
-	route("POST /account/api/verify", m.requireSessionAPI(m.handleStepUpVerify))
+	route("POST /account/api/code", m.requireSessionAPI(m.handleChangeCode))
 	route("POST /account/api/passkeys/begin", m.requireSessionAPI(m.handleRegisterBegin))
 	route("POST /account/api/passkeys/finish", m.requireSessionAPI(m.handleRegisterFinish))
 	route("POST /account/api/passkeys/delete", m.requireSessionAPI(m.handleDeletePasskey))
@@ -891,7 +884,6 @@ func (m *Manager) handleLogout(w http.ResponseWriter, r *http.Request) {
 		if c.Name == sessionCookie {
 			m.mu.Lock()
 			delete(m.sessions, c.Value)
-			delete(m.stepUps, c.Value)
 			delete(m.registrations, c.Value)
 			m.mu.Unlock()
 		}
@@ -1151,7 +1143,6 @@ func (m *Manager) handleRevokeSession(w http.ResponseWriter, r *http.Request) {
 	for tok, s := range m.sessions {
 		if s.ID == req.ID {
 			delete(m.sessions, tok)
-			delete(m.stepUps, tok)
 			delete(m.registrations, tok)
 		}
 	}
