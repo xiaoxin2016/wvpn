@@ -115,6 +115,7 @@
     </span>
     <span class="spacer"></span>
     {{if .SignedIn}}<span class="who">{{.Email}}</span>{{end}}
+    {{if .SignedIn}}<a class="btn" href="/account">账号安全</a>{{end}}
     {{if .Admin}}<a class="btn" href="/admin">访问控制</a>{{end}}
     {{if .SignedIn}}<a class="btn" href="/logout">退出</a>{{end}}
   </div>

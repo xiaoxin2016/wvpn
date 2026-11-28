@@ -77,6 +77,18 @@ type Options struct {
 	// means having read the console.
 	SetupToken string
 
+	// PasskeyPath is the file passkeys are kept in. Empty keeps them in
+	// memory only, which is for tests.
+	PasskeyPath string
+	// MagicFile holds the word that reopens e-mail sign-in for an account
+	// with a passkey. It is read on every attempt; absent or empty, there is
+	// no way back to e-mail sign-in for such an account.
+	MagicFile string
+	// PublicHTTPS reports whether browsers reach the gateway over https even
+	// though this process serves plain http, which a passkey's origin check
+	// has to know.
+	PublicHTTPS func() bool
+
 	Logger *log.Logger
 	// Now is overridable for tests.
 	Now func() time.Time
@@ -190,9 +202,24 @@ type Manager struct {
 	codes    map[string]*codeState
 	ipHits   map[string][]time.Time
 
-	tmplLogin *template.Template
-	tmplAdmin *template.Template
-	tmplSetup *template.Template
+	// passkeys are the accounts' registered passkeys, kept in a file of
+	// their own.
+	passkeys *passkeyStore
+	// logins are passkey sign-ins awaiting the authenticator, by ceremony id.
+	logins map[string]*ceremony
+	// registrations are passkeys being added, by session token.
+	registrations map[string]*ceremony
+	// stepUps say until when a session may change its passkeys, having
+	// confirmed an e-mail code.
+	stepUps map[string]time.Time
+	// fallbacks are browsers that reopened e-mail sign-in with the magic
+	// word, by ticket.
+	fallbacks map[string]time.Time
+
+	tmplLogin   *template.Template
+	tmplAdmin   *template.Template
+	tmplSetup   *template.Template
+	tmplAccount *template.Template
 
 	// setupOpen is true while the gateway still needs an administrator, and
 	// until one has actually signed in.
@@ -250,6 +277,14 @@ func New(opts Options) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
+	account, err := template.ParseFS(assetsFS, "assets/account.html")
+	if err != nil {
+		return nil, err
+	}
+	passkeys, err := loadPasskeys(opts.PasskeyPath)
+	if err != nil {
+		return nil, err
+	}
 
 	m := &Manager{
 		opts:      opts,
@@ -261,8 +296,15 @@ func New(opts Options) (*Manager, error) {
 		tmplLogin: login,
 		tmplAdmin: admin,
 		tmplSetup: setup,
-		setupOpen: opts.SetupToken != "" && len(opts.Store.Get().Admins) == 0,
-		stop:      make(chan struct{}),
+
+		passkeys:      passkeys,
+		logins:        map[string]*ceremony{},
+		registrations: map[string]*ceremony{},
+		stepUps:       map[string]time.Time{},
+		fallbacks:     map[string]time.Time{},
+		tmplAccount:   account,
+		setupOpen:     opts.SetupToken != "" && len(opts.Store.Get().Admins) == 0,
+		stop:          make(chan struct{}),
 	}
 	go m.janitor()
 	return m, nil
@@ -315,6 +357,26 @@ func (m *Manager) sweep() {
 			m.ipHits[ip] = kept
 		}
 	}
+	for id, c := range m.logins {
+		if now.After(c.expires) {
+			delete(m.logins, id)
+		}
+	}
+	for tok, c := range m.registrations {
+		if now.After(c.expires) {
+			delete(m.registrations, tok)
+		}
+	}
+	for tok, until := range m.stepUps {
+		if now.After(until) {
+			delete(m.stepUps, tok)
+		}
+	}
+	for t, until := range m.fallbacks {
+		if now.After(until) {
+			delete(m.fallbacks, t)
+		}
+	}
 }
 
 // CookieName is the name of the session cookie, which the proxy must strip from
@@ -335,7 +397,18 @@ func (m *Manager) Routes(mux *http.ServeMux) {
 	route("GET /login", m.handleLoginPage)
 	route("POST /auth/code", m.handleRequestCode)
 	route("POST /auth/verify", m.handleVerify)
+	route("POST /auth/passkey/options", m.handlePasskeyOptions)
+	route("POST /auth/passkey/verify", m.handlePasskeyVerify)
+	route("POST /auth/fallback", m.handleFallback)
 	route("/logout", m.handleLogout)
+	route("GET /account", m.handleAccountPage)
+	route("GET /account/api/passkeys", m.requireSessionAPI(m.handleListPasskeys))
+	route("POST /account/api/code", m.requireSessionAPI(m.handleStepUpCode))
+	route("POST /account/api/verify", m.requireSessionAPI(m.handleStepUpVerify))
+	route("POST /account/api/passkeys/begin", m.requireSessionAPI(m.handleRegisterBegin))
+	route("POST /account/api/passkeys/finish", m.requireSessionAPI(m.handleRegisterFinish))
+	route("POST /account/api/passkeys/delete", m.requireSessionAPI(m.handleDeletePasskey))
+	route("POST /account/api/passkeys/rename", m.requireSessionAPI(m.handleRenamePasskey))
 	route("GET /admin", m.handleAdminPage)
 	route("GET /admin/api/config", m.requireAdminAPI(m.handleGetConfig))
 	route("POST /admin/api/config", m.requireAdminAPI(m.handleSetConfig))
@@ -460,6 +533,9 @@ func (m *Manager) SessionFor(r *http.Request) (*Session, bool) {
 // outsider nothing about the organisation behind the gateway.
 type loginPageData struct {
 	Next string
+	// Passkey says whether the page offers passkey sign-in. It reveals only
+	// the URL mode, which the address bar already shows.
+	Passkey bool
 }
 
 func (m *Manager) handleLoginPage(w http.ResponseWriter, r *http.Request) {
@@ -475,7 +551,7 @@ func (m *Manager) handleLoginPage(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
-	data := loginPageData{Next: m.safeNext(r.URL.Query().Get("next"))}
+	data := loginPageData{Next: m.safeNext(r.URL.Query().Get("next")), Passkey: m.passkeysAvailable()}
 	if err := m.tmplLogin.Execute(w, data); err != nil {
 		m.log.Printf("auth: rendering login page: %v", err)
 	}
@@ -645,7 +721,12 @@ func (m *Manager) handleRequestCode(w http.ResponseWriter, r *http.Request) {
 	m.mu.Unlock()
 
 	allowed := m.store.Allowed(email)
-	if allowed {
+	if allowed && m.codeWithheld(email, r) {
+		// A passkey account signs in with its passkey. The answer is the same
+		// as for an address that may not sign in at all, so it says nothing
+		// about which kind this one is.
+		m.log.Printf("auth: no code for %s from %s: the account signs in with a passkey", email, m.clientIP(r))
+	} else if allowed {
 		code, err := newCode()
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "服务暂时不可用"})
@@ -703,6 +784,12 @@ func (m *Manager) handleVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	code := strings.TrimSpace(req.Code)
+	// A code issued before the account had a passkey is no way around it.
+	if m.codeWithheld(email, r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "验证码不正确或已过期"})
+		return
+	}
+	ticket, reopened := m.fallbackOpen(r)
 
 	now := m.now()
 	m.mu.Lock()
@@ -746,7 +833,13 @@ func (m *Manager) handleVerify(w http.ResponseWriter, r *http.Request) {
 		// setup link can stop working.
 		m.closeSetup()
 	}
-	m.log.Printf("auth: %s signed in from %s", email, m.clientIP(r))
+	how := ""
+	if reopened && m.passkeys.has(email) {
+		// The magic word opens e-mail sign-in once.
+		m.closeFallback(w, ticket)
+		how = " by e-mail code after the magic word"
+	}
+	m.log.Printf("auth: %s signed in%s from %s", email, how, m.clientIP(r))
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "redirect": m.safeNext(req.Next), "admin": s.Admin})
 }
 
@@ -798,6 +891,8 @@ func (m *Manager) handleLogout(w http.ResponseWriter, r *http.Request) {
 		if c.Name == sessionCookie {
 			m.mu.Lock()
 			delete(m.sessions, c.Value)
+			delete(m.stepUps, c.Value)
+			delete(m.registrations, c.Value)
 			m.mu.Unlock()
 		}
 	}
@@ -1056,6 +1151,8 @@ func (m *Manager) handleRevokeSession(w http.ResponseWriter, r *http.Request) {
 	for tok, s := range m.sessions {
 		if s.ID == req.ID {
 			delete(m.sessions, tok)
+			delete(m.stepUps, tok)
+			delete(m.registrations, tok)
 		}
 	}
 	m.mu.Unlock()

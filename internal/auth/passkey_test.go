@@ -1,0 +1,599 @@
+package auth
+
+import (
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"io"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/fxamacker/cbor/v2"
+	"github.com/go-webauthn/webauthn/webauthn"
+
+	"github.com/xiaoxin2016/wvpn/internal/store"
+)
+
+// The portal host the tests sign in on, as the sub-domain URL mode gives it.
+const (
+	testPortal = "app.wp.corp.test"
+	testOrigin = "https://" + testPortal
+)
+
+var b64 = base64.RawURLEncoding
+
+// softAuthenticator is a passkey held in memory: it makes and signs exactly
+// what a platform authenticator would, so the gateway's real WebAuthn checks
+// run against it.
+type softAuthenticator struct {
+	key    *ecdsa.PrivateKey
+	id     []byte
+	handle []byte
+	count  uint32
+	origin string
+}
+
+func newSoftAuthenticator(t *testing.T) *softAuthenticator {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := make([]byte, 16)
+	rand.Read(id)
+	return &softAuthenticator{key: key, id: id, origin: testOrigin}
+}
+
+func (a *softAuthenticator) authData(rpID string, flags byte, attested []byte) []byte {
+	h := sha256.Sum256([]byte(rpID))
+	out := append([]byte{}, h[:]...)
+	out = append(out, flags)
+	out = binary.BigEndian.AppendUint32(out, a.count)
+	return append(out, attested...)
+}
+
+func (a *softAuthenticator) clientData(kind, challenge string) []byte {
+	data, _ := json.Marshal(map[string]any{"type": kind, "challenge": challenge, "origin": a.origin, "crossOrigin": false})
+	return data
+}
+
+const (
+	flagUP = 0x01
+	flagUV = 0x04
+	flagAT = 0x40
+)
+
+// create answers navigator.credentials.create with a "none" attestation.
+func (a *softAuthenticator) create(t *testing.T, options map[string]any) map[string]any {
+	t.Helper()
+	pk := options["publicKey"].(map[string]any)
+	rp := pk["rp"].(map[string]any)["id"].(string)
+	handle, err := b64.DecodeString(pk["user"].(map[string]any)["id"].(string))
+	if err != nil {
+		t.Fatalf("user id: %v", err)
+	}
+	a.handle = handle
+
+	x, y := a.key.PublicKey.X.FillBytes(make([]byte, 32)), a.key.PublicKey.Y.FillBytes(make([]byte, 32))
+	cose, err := cbor.Marshal(map[int]any{1: 2, 3: -7, -1: 1, -2: x, -3: y})
+	if err != nil {
+		t.Fatal(err)
+	}
+	attested := make([]byte, 16) // AAGUID: none
+	attested = binary.BigEndian.AppendUint16(attested, uint16(len(a.id)))
+	attested = append(attested, a.id...)
+	attested = append(attested, cose...)
+	att, err := cbor.Marshal(map[string]any{
+		"fmt":      "none",
+		"attStmt":  map[string]any{},
+		"authData": a.authData(rp, flagUP|flagUV|flagAT, attested),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return map[string]any{
+		"id": b64.EncodeToString(a.id), "rawId": b64.EncodeToString(a.id), "type": "public-key",
+		"response": map[string]any{
+			"clientDataJSON":    b64.EncodeToString(a.clientData("webauthn.create", pk["challenge"].(string))),
+			"attestationObject": b64.EncodeToString(att),
+			"transports":        []string{"internal"},
+		},
+		"clientExtensionResults": map[string]any{},
+	}
+}
+
+// get answers navigator.credentials.get, signing the server's challenge.
+func (a *softAuthenticator) get(t *testing.T, options map[string]any) map[string]any {
+	t.Helper()
+	pk := options["publicKey"].(map[string]any)
+	a.count++
+	auth := a.authData(pk["rpId"].(string), flagUP|flagUV, nil)
+	cd := a.clientData("webauthn.get", pk["challenge"].(string))
+	cdHash := sha256.Sum256(cd)
+	digest := sha256.Sum256(append(append([]byte{}, auth...), cdHash[:]...))
+	sig, err := ecdsa.SignASN1(rand.Reader, a.key, digest[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return map[string]any{
+		"id": b64.EncodeToString(a.id), "rawId": b64.EncodeToString(a.id), "type": "public-key",
+		"response": map[string]any{
+			"clientDataJSON":    b64.EncodeToString(cd),
+			"authenticatorData": b64.EncodeToString(auth),
+			"signature":         b64.EncodeToString(sig),
+			"userHandle":        b64.EncodeToString(a.handle),
+		},
+		"clientExtensionResults": map[string]any{},
+	}
+}
+
+// passkeyRig is a gateway in the sub-domain URL mode, which is the one that
+// offers passkeys, with a magic word on disk.
+type passkeyRig struct {
+	m      *Manager
+	srv    *httptest.Server
+	mailer captureMailer
+	cfg    *store.Store
+	magic  string
+}
+
+func newPasskeyRig(t *testing.T) *passkeyRig {
+	t.Helper()
+	dir := t.TempDir()
+	magic := filepath.Join(dir, "magic.txt")
+	if err := os.WriteFile(magic, []byte("open sesame 芝麻开门\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := newStore(t, store.Config{DefaultDomain: "corp.test", AllowedUsers: []string{"*@corp.test"}})
+	mailer := captureMailer{ch: make(chan [3]string, 8)}
+	m, err := New(Options{
+		Store:       cfg,
+		Mailer:      mailer,
+		Logger:      log.New(os.Stderr, "test ", 0),
+		PasskeyPath: filepath.Join(dir, "passkeys.json"),
+		MagicFile:   magic,
+		Site: func() SiteInfo {
+			return SiteInfo{GatewayHost: testPortal, CookieDomain: ".wp.corp.test", LoginOrigin: testOrigin, NextDomain: "wp.corp.test"}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(m.Close)
+	srv, _ := newServer(t, m)
+	return &passkeyRig{m: m, srv: srv, mailer: mailer, cfg: cfg, magic: magic}
+}
+
+// call makes a request the way the browser does behind nginx: to the portal
+// host, over https.
+func (rig *passkeyRig) call(t *testing.T, c *http.Client, method, path string, body any) (int, map[string]any) {
+	t.Helper()
+	var r io.Reader
+	if body != nil {
+		data, _ := json.Marshal(body)
+		r = bytes.NewReader(data)
+	}
+	req, err := http.NewRequest(method, rig.srv.URL+path, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Host = testPortal
+	req.Header.Set("X-Forwarded-Proto", "https")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	out := map[string]any{}
+	data, _ := io.ReadAll(resp.Body)
+	json.Unmarshal(data, &out)
+	if out["body"] == nil {
+		out["body"] = string(data)
+	}
+	return resp.StatusCode, out
+}
+
+// mail waits for one message, or fails.
+func (rig *passkeyRig) mail(t *testing.T) [3]string {
+	t.Helper()
+	select {
+	case m := <-rig.mailer.ch:
+		return m
+	case <-time.After(2 * time.Second):
+		t.Fatal("no mail was sent")
+	}
+	return [3]string{}
+}
+
+// noMail checks nothing is sent for a while.
+func (rig *passkeyRig) noMail(t *testing.T) {
+	t.Helper()
+	select {
+	case m := <-rig.mailer.ch:
+		t.Fatalf("mail was sent to %s: %s", m[0], m[1])
+	case <-time.After(200 * time.Millisecond):
+	}
+}
+
+func (rig *passkeyRig) signInByCode(t *testing.T, c *http.Client, local string) {
+	t.Helper()
+	rig.call(t, c, "POST", "/auth/code", map[string]string{"email": local})
+	code := codeRe.FindStringSubmatch(rig.mail(t)[2])
+	if status, out := rig.call(t, c, "POST", "/auth/verify", map[string]string{"email": local, "code": code[1]}); status != http.StatusOK {
+		t.Fatalf("e-mail sign-in for %s: %d %v", local, status, out)
+	}
+}
+
+// addPasskey goes through the account page: e-mail code first, then the
+// authenticator.
+func (rig *passkeyRig) addPasskey(t *testing.T, c *http.Client, a *softAuthenticator, note string) map[string]any {
+	t.Helper()
+	if status, out := rig.call(t, c, "POST", "/account/api/passkeys/begin", map[string]any{}); status != http.StatusForbidden || out["need_verify"] != true {
+		t.Fatalf("adding a passkey without the e-mail code: %d %v", status, out)
+	}
+	rig.call(t, c, "POST", "/account/api/code", map[string]any{})
+	sent := rig.mail(t)
+	if !strings.Contains(sent[1], "Passkey") || !strings.Contains(sent[2], "新增或删除 Passkey") {
+		t.Errorf("the change code does not say what it is for: %q", sent[1])
+	}
+	code := codeRe.FindStringSubmatch(sent[2])
+	if status, out := rig.call(t, c, "POST", "/account/api/verify", map[string]string{"code": code[1]}); status != http.StatusOK || out["verified"].(float64) <= 0 {
+		t.Fatalf("confirming the change code: %d %v", status, out)
+	}
+	status, begin := rig.call(t, c, "POST", "/account/api/passkeys/begin", map[string]any{})
+	if status != http.StatusOK {
+		t.Fatalf("begin: %d %v", status, begin)
+	}
+	options := begin["options"].(map[string]any)
+	sel := options["publicKey"].(map[string]any)["authenticatorSelection"].(map[string]any)
+	if sel["residentKey"] != "required" || sel["userVerification"] != "required" {
+		t.Errorf("registration does not demand a discoverable, user-verified passkey: %v", sel)
+	}
+	status, done := rig.call(t, c, "POST", "/account/api/passkeys/finish", map[string]any{"credential": a.create(t, options), "note": note})
+	if status != http.StatusOK {
+		t.Fatalf("finish: %d %v", status, done)
+	}
+	return done
+}
+
+func (rig *passkeyRig) passkeySignIn(t *testing.T, c *http.Client, a *softAuthenticator) (int, map[string]any) {
+	t.Helper()
+	status, opts := rig.call(t, c, "POST", "/auth/passkey/options", map[string]any{})
+	if status != http.StatusOK {
+		t.Fatalf("options: %d %v", status, opts)
+	}
+	return rig.call(t, c, "POST", "/auth/passkey/verify", map[string]any{
+		"id": opts["id"], "credential": a.get(t, opts["options"].(map[string]any)),
+	})
+}
+
+func whoAmI(t *testing.T, rig *passkeyRig, c *http.Client) string {
+	t.Helper()
+	_, out := rig.call(t, c, "GET", "/", nil)
+	return out["body"].(string)
+}
+
+func TestPasskeyRegistrationAndSignIn(t *testing.T) {
+	rig := newPasskeyRig(t)
+	alice := newClient()
+	rig.signInByCode(t, alice, "alice")
+
+	_, state := rig.call(t, alice, "GET", "/account/api/passkeys", nil)
+	if state["available"] != true || len(state["passkeys"].([]any)) != 0 {
+		t.Fatalf("account page before any passkey: %v", state)
+	}
+
+	key := newSoftAuthenticator(t)
+	done := rig.addPasskey(t, alice, key, "  办公室   电脑 ")
+	list := done["passkeys"].([]any)
+	if len(list) != 1 || list[0].(map[string]any)["note"] != "办公室 电脑" {
+		t.Fatalf("passkeys after adding one: %v", list)
+	}
+
+	// A different browser now: the passkey signs in, without an address.
+	laptop := newClient()
+	if status, out := rig.passkeySignIn(t, laptop, key); status != http.StatusOK {
+		t.Fatalf("passkey sign-in: %d %v", status, out)
+	}
+	if got := whoAmI(t, rig, laptop); got != "hello alice@corp.test" {
+		t.Errorf("signed in as %q", got)
+	}
+	_, state = rig.call(t, alice, "GET", "/account/api/passkeys", nil)
+	if used := state["passkeys"].([]any)[0].(map[string]any)["last_used"]; used == nil {
+		t.Error("the sign-in was not recorded against the passkey")
+	}
+
+	// The same authenticator cannot be added twice.
+	status, begin := rig.call(t, alice, "POST", "/account/api/passkeys/begin", map[string]any{})
+	excluded := begin["options"].(map[string]any)["publicKey"].(map[string]any)["excludeCredentials"].([]any)
+	if status != http.StatusOK || len(excluded) != 1 {
+		t.Errorf("the existing passkey is not excluded: %d %v", status, excluded)
+	}
+
+	// Passkeys survive a restart: they are in their own file.
+	reloaded, err := loadPasskeys(rig.m.opts.PasskeyPath)
+	if err != nil || !reloaded.has("alice@corp.test") {
+		t.Errorf("passkeys did not reach the file: %v", err)
+	}
+}
+
+func TestPasskeySignInRefusals(t *testing.T) {
+	rig := newPasskeyRig(t)
+	alice := newClient()
+	rig.signInByCode(t, alice, "alice")
+	key := newSoftAuthenticator(t)
+	rig.addPasskey(t, alice, key, "phone")
+
+	denied := func(t *testing.T, status int, out map[string]any) {
+		t.Helper()
+		if status != http.StatusUnauthorized || out["error"] != passkeyDenied {
+			t.Errorf("want 401 %q, got %d %v", passkeyDenied, status, out)
+		}
+	}
+
+	t.Run("signature from another key", func(t *testing.T) {
+		forger := newSoftAuthenticator(t)
+		forger.id, forger.handle = key.id, key.handle // claims to be the registered passkey
+		status, out := rig.passkeySignIn(t, newClient(), forger)
+		denied(t, status, out)
+	})
+
+	t.Run("challenge used twice", func(t *testing.T) {
+		c := newClient()
+		_, opts := rig.call(t, c, "POST", "/auth/passkey/options", map[string]any{})
+		body := map[string]any{"id": opts["id"], "credential": key.get(t, opts["options"].(map[string]any))}
+		if status, out := rig.call(t, c, "POST", "/auth/passkey/verify", body); status != http.StatusOK {
+			t.Fatalf("first use: %d %v", status, out)
+		}
+		status, out := rig.call(t, newClient(), "POST", "/auth/passkey/verify", body)
+		denied(t, status, out)
+	})
+
+	t.Run("another site's origin", func(t *testing.T) {
+		// What a proxied page under the same wildcard domain would produce.
+		evil := *key
+		evil.origin = "https://evil-example-com.wp.corp.test"
+		status, out := rig.passkeySignIn(t, newClient(), &evil)
+		denied(t, status, out)
+	})
+
+	t.Run("counter going backwards", func(t *testing.T) {
+		clone := *key
+		clone.count = 0 // a copy of the key that has not kept up
+		status, out := rig.passkeySignIn(t, newClient(), &clone)
+		denied(t, status, out)
+	})
+
+	t.Run("account taken off the allowlist", func(t *testing.T) {
+		cfg := rig.cfg.Get()
+		cfg.AllowedUsers = []string{"bob@corp.test"}
+		if err := rig.cfg.Set(cfg); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			cfg.AllowedUsers = []string{"*@corp.test"}
+			rig.cfg.Set(cfg)
+		})
+		status, out := rig.passkeySignIn(t, newClient(), key)
+		denied(t, status, out)
+	})
+}
+
+// An account with a passkey gets no e-mail code — not by asking for one, and
+// not with a code issued before the passkey existed — until this browser has
+// typed the magic word. Even then the code still has to arrive.
+func TestPasskeyAccountsSignInOnlyWithThePasskey(t *testing.T) {
+	rig := newPasskeyRig(t)
+	alice := newClient()
+
+	// A code is issued while the account still signs in by e-mail…
+	rig.call(t, alice, "POST", "/auth/code", map[string]string{"email": "alice"})
+	early := codeRe.FindStringSubmatch(rig.mail(t)[2])[1]
+
+	// …and then the account gets a passkey from another browser.
+	owner := newClient()
+	rig.m.mu.Lock()
+	delete(rig.m.codes, "alice@corp.test")
+	rig.m.mu.Unlock()
+	rig.signInByCode(t, owner, "alice")
+	rig.addPasskey(t, owner, newSoftAuthenticator(t), "phone")
+
+	if status, _ := rig.call(t, alice, "POST", "/auth/verify", map[string]string{"email": "alice", "code": early}); status != http.StatusUnauthorized {
+		t.Errorf("a code from before the passkey still signed in: %d", status)
+	}
+
+	stranger := newClient()
+	status, out := rig.call(t, stranger, "POST", "/auth/code", map[string]string{"email": "alice"})
+	if status != http.StatusOK || out["ok"] != true {
+		t.Errorf("the answer for a passkey account differs from any other: %d %v", status, out)
+	}
+	rig.noMail(t)
+
+	// The wrong word: nothing happens, and nothing says so.
+	status, out = rig.call(t, stranger, "POST", "/auth/fallback", map[string]string{"word": "open sesame"})
+	if status != http.StatusOK || out["ok"] != false {
+		t.Errorf("wrong word: %d %v", status, out)
+	}
+	rig.call(t, stranger, "POST", "/auth/code", map[string]string{"email": "alice"})
+	rig.noMail(t)
+
+	// The right one, surrounding space and all, opens e-mail sign-in for this
+	// browser — but only through the mailbox.
+	status, out = rig.call(t, stranger, "POST", "/auth/fallback", map[string]string{"word": " open sesame 芝麻开门 "})
+	if status != http.StatusOK || out["ok"] != true {
+		t.Fatalf("right word: %d %v", status, out)
+	}
+	if status, _ := rig.call(t, newClient(), "POST", "/auth/code", map[string]string{"email": "alice"}); status != http.StatusOK {
+		t.Fatal("unexpected status")
+	}
+	rig.noMail(t) // another browser is not affected
+	rig.m.mu.Lock()
+	delete(rig.m.codes, "alice@corp.test")
+	rig.m.mu.Unlock()
+	rig.signInByCode(t, stranger, "alice")
+	if got := whoAmI(t, rig, stranger); got != "hello alice@corp.test" {
+		t.Errorf("signed in as %q", got)
+	}
+
+	// The word opens it once.
+	logout, _ := http.NewRequest("GET", rig.srv.URL+"/logout", nil)
+	logout.Host = testPortal
+	stranger.Do(logout)
+	rig.m.mu.Lock()
+	delete(rig.m.codes, "alice@corp.test")
+	rig.m.mu.Unlock()
+	rig.call(t, stranger, "POST", "/auth/code", map[string]string{"email": "alice"})
+	rig.noMail(t)
+
+	// Accounts without a passkey are untouched by any of it.
+	rig.signInByCode(t, newClient(), "bob")
+}
+
+func TestMagicWordFileGoneClosesTheWayBack(t *testing.T) {
+	rig := newPasskeyRig(t)
+	if err := os.Remove(rig.magic); err != nil {
+		t.Fatal(err)
+	}
+	c := newClient()
+	for _, word := range []string{"open sesame 芝麻开门", "", " "} {
+		if _, out := rig.call(t, c, "POST", "/auth/fallback", map[string]string{"word": word}); out["ok"] != false {
+			t.Errorf("word %q opened e-mail sign-in with no magic file", word)
+		}
+	}
+	// An empty file is the same as none.
+	os.WriteFile(rig.magic, []byte("\n  \n"), 0o600)
+	if _, out := rig.call(t, c, "POST", "/auth/fallback", map[string]string{"word": ""}); out["ok"] != false {
+		t.Error("an empty magic file matched an empty word")
+	}
+}
+
+// Codes for changing passkeys and codes for signing in are not interchangeable.
+func TestChangeCodesAreNotSignInCodes(t *testing.T) {
+	rig := newPasskeyRig(t)
+	alice := newClient()
+	rig.signInByCode(t, alice, "alice")
+
+	rig.call(t, alice, "POST", "/account/api/code", map[string]any{})
+	change := codeRe.FindStringSubmatch(rig.mail(t)[2])[1]
+	if status, _ := rig.call(t, newClient(), "POST", "/auth/verify", map[string]string{"email": "alice", "code": change}); status == http.StatusOK {
+		t.Error("a passkey change code signed in")
+	}
+
+	rig.call(t, newClient(), "POST", "/auth/code", map[string]string{"email": "alice"})
+	login := codeRe.FindStringSubmatch(rig.mail(t)[2])[1]
+	if status, _ := rig.call(t, alice, "POST", "/account/api/verify", map[string]string{"code": login}); status == http.StatusOK {
+		t.Error("a sign-in code cleared a passkey change")
+	}
+}
+
+func TestDeletingAPasskeyNeedsTheCodeAndRestoresEmail(t *testing.T) {
+	rig := newPasskeyRig(t)
+	alice := newClient()
+	rig.signInByCode(t, alice, "alice")
+	done := rig.addPasskey(t, alice, newSoftAuthenticator(t), "phone")
+	id := done["passkeys"].([]any)[0].(map[string]any)["id"].(string)
+
+	// Renaming changes a label and needs no code…
+	if status, out := rig.call(t, alice, "POST", "/account/api/passkeys/rename", map[string]string{"id": id, "note": "旧手机"}); status != http.StatusOK ||
+		out["passkeys"].([]any)[0].(map[string]any)["note"] != "旧手机" {
+		t.Errorf("rename: %d %v", status, out)
+	}
+	if status, _ := rig.call(t, alice, "POST", "/account/api/passkeys/rename", map[string]string{"id": id, "note": strings.Repeat("长", 41)}); status != http.StatusBadRequest {
+		t.Errorf("an over-long note was accepted: %d", status)
+	}
+
+	// …deleting does, once the confirmed code has run out.
+	rig.m.mu.Lock()
+	for tok := range rig.m.stepUps {
+		rig.m.stepUps[tok] = time.Now().Add(-time.Second)
+	}
+	rig.m.mu.Unlock()
+	if status, out := rig.call(t, alice, "POST", "/account/api/passkeys/delete", map[string]string{"id": id}); status != http.StatusForbidden || out["need_verify"] != true {
+		t.Fatalf("delete without the code: %d %v", status, out)
+	}
+	rig.call(t, alice, "POST", "/account/api/code", map[string]any{})
+	code := codeRe.FindStringSubmatch(rig.mail(t)[2])[1]
+	rig.call(t, alice, "POST", "/account/api/verify", map[string]string{"code": code})
+	if status, out := rig.call(t, alice, "POST", "/account/api/passkeys/delete", map[string]string{"id": id}); status != http.StatusOK || len(out["passkeys"].([]any)) != 0 {
+		t.Fatalf("delete: %d %v", status, out)
+	}
+
+	// With no passkey left, the account signs in by e-mail again.
+	rig.signInByCode(t, newClient(), "alice")
+}
+
+// Under the path URL modes every proxied page shares the sign-in page's origin,
+// so passkeys are not offered at all.
+func TestPasskeysNeedAPortalHostOfTheirOwn(t *testing.T) {
+	m, mailer := newManager(t, store.Config{DefaultDomain: "corp.test", AllowedUsers: []string{"*@corp.test"}})
+	srv, c := newServer(t, m)
+	signIn(t, c, srv, mailer, "alice")
+
+	resp, err := c.Get(srv.URL + "/account/api/passkeys")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var state map[string]any
+	json.NewDecoder(resp.Body).Decode(&state)
+	resp.Body.Close()
+	if state["available"] != false || !strings.Contains(state["reason"].(string), "子域名模式") {
+		t.Errorf("account page under the path mode: %v", state)
+	}
+	if status, _ := postJSON(t, c, srv.URL+"/auth/passkey/options", map[string]any{}); status != http.StatusNotFound {
+		t.Errorf("passkey sign-in offered under the path mode: %d", status)
+	}
+	page, _ := c.Get(srv.URL + "/login")
+	body, _ := io.ReadAll(page.Body)
+	page.Body.Close()
+	if strings.Contains(string(body), `data-passkey="1"`) {
+		t.Error("the sign-in page offers passkeys under the path mode")
+	}
+}
+
+// The store keeps what it is given and nothing it should not.
+func TestPasskeyStoreRoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pk.json")
+	s, _ := loadPasskeys(path)
+	u, err := s.user("alice@corp.test")
+	if err != nil || len(u.WebAuthnID()) != 32 {
+		t.Fatalf("handle: %v %d", err, len(u.WebAuthnID()))
+	}
+	if s.has("alice@corp.test") {
+		t.Error("an account with only a handle counts as having a passkey")
+	}
+	if err := s.add("alice@corp.test", webauthn.Credential{ID: []byte{1, 2, 3}}, "phone", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	info, _ := os.Stat(path)
+	if info.Mode().Perm() != 0o600 {
+		t.Errorf("passkey file mode %v, want 0600", info.Mode().Perm())
+	}
+	again, _ := loadPasskeys(path)
+	if back, ok := again.byHandle(u.WebAuthnID()); !ok || back.email != "alice@corp.test" || len(back.creds) != 1 {
+		t.Errorf("after reload: %+v %v", back, ok)
+	}
+	if strings.Contains(mustRead(t, path), "alice@corp.test\":{\"handle\":\"\"") {
+		t.Error("handle not stored")
+	}
+}
+
+func mustRead(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}

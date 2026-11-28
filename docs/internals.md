@@ -13,6 +13,8 @@ internal/webvpn/rewrite.go  HTML / CSS 改写（基于 x/net/html tokenizer，�
 internal/webvpn/proxy.go    ReverseProxy 装配、请求/响应改写、Cookie 重定域
 internal/webvpn/guard.go    目标策略：启动参数硬边界 + 后台站点清单 + 反 DNS 重绑定
 internal/webvpn/tls.go      自定义 TLS 拨号：证书验证失败转为询问，确认后按指纹固定信任；可限定 ALPN（WebSocket 握手只用 HTTP/1.1）
+internal/auth/passkeys.go   Passkey 存储（独立文件、随机用户句柄、备注、签名计数）
+internal/auth/passkey_auth.go  Passkey 注册与登录（go-webauthn）、仅 Passkey 规则、magic word 退回邮箱验证码、增删前的邮件验证
 internal/webvpn/restore.go  请求参数中的网关地址还原为真实地址（SSO 回跳）
 internal/webvpn/pages.go    每个浏览器的访问轨迹，用于判定裸网关地址代表哪个站点
 internal/webvpn/cookie.go   Cookie 按原始字节改写（不经 Go 的 cookie 解析/序列化）
@@ -29,7 +31,7 @@ internal/auth/assets/       初始化页、登录页与管理后台模板
 
 ```bash
 go build -o webvpn ./cmd/webvpn
-./webvpn -version          # webvpn dev (commit none, built unknown, go1.24.x)
+./webvpn -version          # webvpn dev (commit none, built unknown, go1.26.x)
 ```
 
 打版本时推一个 `v` 开头的 tag，GitHub Actions（`.github/workflows/release.yml`）会跑
@@ -64,7 +66,8 @@ WebSocket（握手带站点 Origin 与 Cookie、`ws://` 地址按站点处理、
 TLS 证书（证书私钥成对校验、私钥不回显、留空沿用、显式清除、证书信息解析）、
 SMTP 传输组合（25 端口无认证、明文认证默认拒绝且提示开关、AUTH LOGIN、CRAM-MD5 优先、必须加密）、
 反向代理下的客户端 IP 识别（环回对端读 X-Real-IP，远端客户端无法伪造）、
-访问策略（黑白名单在主机名与解析地址两个阶段的判定）、附加请求头（按站点匹配、覆盖浏览器同名头、后者优先、保留头与换行注入被拒、XFF 规则仅在透传关闭时生效）、来源 IP 透传关闭时 X-Real-IP 一并去掉、端到端代理（含 gzip、跳转、
+访问策略（黑白名单在主机名与解析地址两个阶段的判定）、附加请求头（按站点匹配、覆盖浏览器同名头、后者优先、保留头与换行注入被拒、XFF 规则仅在透传关闭时生效）、来源 IP 透传关闭时 X-Real-IP 一并去掉、
+Passkey（软件认证器跑完整注册与登录、伪造签名/重放挑战/他站源/计数器倒退/移出名单一律拒绝、仅 Passkey 规则与 magic word、增删需专用验证码、路径模式不提供）、端到端代理（含 gzip、跳转、
 Cookie 重定域、Referer/Origin 翻译、会话 Cookie 剥离、站点清单拦截）、
 登录全流程（含错误码、单次使用、限流、越权与跨站 POST 拒绝）、
 登录页不泄露产品名与默认域、配置持久化与校验。

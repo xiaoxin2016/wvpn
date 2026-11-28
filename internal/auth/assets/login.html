@@ -80,13 +80,34 @@
   .sent b{color:var(--fg); font-weight:560}
   .foot{margin-top:22px; padding-top:16px; border-top:1px solid var(--line);
         color:var(--faint); font-size:12px; text-align:center}
+  button.secondary{
+    width:100%; margin-top:10px; padding:10px 14px; border-radius:10px; cursor:pointer;
+    border:1px solid var(--border); background:var(--card); color:var(--fg); font:inherit; font-weight:560;
+    display:flex; align-items:center; justify-content:center; gap:8px;
+  }
+  button.secondary:hover{border-color:var(--accent); color:var(--accent)}
+  button.secondary svg, button.primary svg{width:17px; height:17px; fill:none; stroke:currentColor;
+    stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round}
+  button.primary.icon{display:flex; align-items:center; justify-content:center; gap:8px}
+  .or{display:flex; align-items:center; gap:10px; margin:18px 0 0; color:var(--faint); font-size:12px}
+  .or::before, .or::after{content:""; flex:1; height:1px; background:var(--line)}
 </style>
 </head>
-<body data-next="{{.Next}}">
+<body data-next="{{.Next}}" data-passkey="{{if .Passkey}}1{{end}}">
   <main class="card">
     <div class="mark" aria-hidden="true">
       <svg viewBox="0 0 24 24"><path d="M12 3 4 6.5v5c0 4.6 3.2 8.6 8 9.5 4.8-.9 8-4.9 8-9.5v-5L12 3Z"/></svg>
     </div>
+
+    <section id="step-passkey" class="hidden">
+      <h1>登录</h1>
+      <p class="sub">使用这台设备上的 Passkey 登录。</p>
+      <button class="primary icon" id="passkey-main" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="9" r="4"/><path d="M3 21v-1a5 5 0 0 1 5-5h1.5M15 14.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5Zm0 0V21m0-3h2.5"/></svg>
+        使用 Passkey 登录
+      </button>
+      <div class="row"><span></span><button class="link" id="other" type="button">其他账号登录</button></div>
+    </section>
 
     <section id="step-email">
       <h1>登录</h1>
@@ -97,6 +118,19 @@
                spellcheck="false" autofocus placeholder="user@domain.com">
       </div>
       <button class="primary" id="send">发送验证码</button>
+      <div id="passkey-alt" class="hidden">
+        <p class="or">或</p>
+        <button class="secondary" id="passkey-btn" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="9" r="4"/><path d="M3 21v-1a5 5 0 0 1 5-5h1.5M15 14.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5Zm0 0V21m0-3h2.5"/></svg>
+          使用 Passkey 登录
+        </button>
+      </div>
+    </section>
+
+    <section id="step-denied" class="hidden denied">
+      <h1>登录失败</h1>
+      <p class="sub">无权限。</p>
+      <div class="row"><span></span><button class="link" id="denied-back" type="button" tabindex="-1">返回</button></div>
     </section>
 
     <section id="step-code" class="hidden">
@@ -124,6 +158,21 @@
   const next = document.body.dataset.next || "/";
   const msg = $("msg");
   let email = "", timer = null;
+
+  // Passkeys need the gateway's own portal host (the server says whether it
+  // has one), a browser that knows WebAuthn, and https.
+  const passkeyOn = document.body.dataset.passkey === "1" && !!window.PublicKeyCredential &&
+    window.isSecureContext && !!navigator.credentials;
+  // This browser has added or used a passkey before: offer it first.
+  let remembered = false;
+  try { remembered = localStorage.getItem("passkey-signin") === "1"; } catch (e) {}
+
+  const STEPS = ["step-passkey", "step-email", "step-code", "step-denied"];
+  function show(id){
+    STEPS.forEach(s => $(s).classList.toggle("hidden", s !== id));
+    capturing = id === "step-denied";
+    typed = "";
+  }
 
   function say(text, kind){ msg.textContent = text || ""; msg.className = "msg" + (kind ? " " + kind : ""); }
 
@@ -161,8 +210,7 @@
     // Echo only what was typed: the page must not reveal the domain the
     // gateway completes bare user names with.
     $("sent-to").textContent = raw.includes("@") ? raw : "你的邮箱";
-    $("step-email").classList.add("hidden");
-    $("step-code").classList.remove("hidden");
+    show("step-code");
     $("code").focus();
     say("若该地址已获授权，验证码将在数秒内送达。");
     countdown(data.resend_after || 60);
@@ -179,13 +227,124 @@
     location.href = data.redirect || "/";
   }
 
+  // ---- passkey -------------------------------------------------------------
+
+  const b64u = {
+    toBuf(s){ s = s.replace(/-/g, "+").replace(/_/g, "/"); while (s.length % 4) s += "=";
+      const bin = atob(s); const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i); return out.buffer; },
+    fromBuf(buf){ const bytes = new Uint8Array(buf); let bin = "";
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""); }
+  };
+
+  function requestOptions(o){
+    if (PublicKeyCredential.parseRequestOptionsFromJSON) return PublicKeyCredential.parseRequestOptionsFromJSON(o);
+    const pk = Object.assign({}, o);
+    pk.challenge = b64u.toBuf(o.challenge);
+    pk.allowCredentials = (o.allowCredentials || []).map(c => Object.assign({}, c, {id: b64u.toBuf(c.id)}));
+    return pk;
+  }
+
+  function assertionJSON(cred){
+    if (typeof cred.toJSON === "function") return cred.toJSON();
+    const r = cred.response;
+    return {
+      id: cred.id, rawId: b64u.fromBuf(cred.rawId), type: cred.type,
+      authenticatorAttachment: cred.authenticatorAttachment || undefined,
+      clientExtensionResults: cred.getClientExtensionResults ? cred.getClientExtensionResults() : {},
+      response: {
+        clientDataJSON: b64u.fromBuf(r.clientDataJSON),
+        authenticatorData: b64u.fromBuf(r.authenticatorData),
+        signature: b64u.fromBuf(r.signature),
+        userHandle: r.userHandle ? b64u.fromBuf(r.userHandle) : undefined
+      }
+    };
+  }
+
+  let busy = false;
+  async function passkeyLogin(auto){
+    if (busy) return;
+    busy = true; say("");
+    let asked = 0;
+    try {
+      const opts = await post("/auth/passkey/options", {});
+      if (opts.status !== 200 || !opts.data.ok) throw new Error("options");
+      asked = performance.now();
+      const cred = await navigator.credentials.get({publicKey: requestOptions(opts.data.options.publicKey)});
+      const res = await post("/auth/passkey/verify", {id: opts.data.id, credential: assertionJSON(cred), next: next});
+      if (res.status !== 200 || !res.data.ok) throw new Error("verify");
+      try { localStorage.setItem("passkey-signin", "1"); } catch (e) {}
+      say("登录成功，正在跳转…", "ok");
+      location.href = res.data.redirect || "/";
+    } catch (e) {
+      busy = false;
+      // A prompt opened on page load that the browser turned down at once —
+      // the tab was not focused — was never in front of anyone. Leave the
+      // button for them instead of reporting a failure they did not have.
+      if (auto && e && e.name === "NotAllowedError" && asked && performance.now() - asked < 800) {
+        show("step-passkey");
+        return;
+      }
+      show("step-denied");
+      if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+    }
+  }
+
+  // ---- the failure page ------------------------------------------------------
+  //
+  // It says only that the sign-in failed. Keys pressed while it is up go
+  // nowhere visible: there is no field, nothing is echoed, and they are kept
+  // from the browser's own handling (find-as-you-type, scrolling, the focused
+  // link). Enter sends what was typed; the server either reopens e-mail
+  // sign-in for this browser or nothing happens at all.
+  let capturing = false, typed = "";
+  document.addEventListener("keydown", function(e){
+    if (!capturing || e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key === "Enter"){
+      e.preventDefault(); e.stopPropagation();
+      const word = typed; typed = "";
+      if (word) submitWord(word);
+      return;
+    }
+    if (e.key === "Backspace"){ e.preventDefault(); e.stopPropagation(); typed = typed.slice(0, -1); return; }
+    if (e.key === "Escape"){ typed = ""; return; }
+    if (e.key.length === 1){
+      e.preventDefault(); e.stopPropagation();
+      if (typed.length < 256) typed += e.key;
+    }
+  }, true);
+
+  async function submitWord(word){
+    const {status, data} = await post("/auth/fallback", {word: word});
+    if (status === 200 && data && data.ok){
+      show("step-email");
+      $("email").focus();
+    }
+  }
+
+  $("denied-back").addEventListener("click", function(){
+    show(remembered && passkeyOn ? "step-passkey" : "step-email");
+  });
+  $("other").addEventListener("click", function(){ show("step-email"); $("email").focus(); });
+  $("passkey-main").addEventListener("click", () => passkeyLogin(false));
+  $("passkey-btn").addEventListener("click", () => passkeyLogin(false));
+
+  if (passkeyOn){
+    $("passkey-alt").classList.remove("hidden");
+    if (remembered){
+      show("step-passkey");
+      const start = () => passkeyLogin(true);
+      if (document.hasFocus()) start(); else window.addEventListener("focus", start, {once: true});
+    }
+  }
+
   $("send").addEventListener("click", sendCode);
   $("verify").addEventListener("click", verify);
   $("resend").addEventListener("click", sendCode);
   $("back").addEventListener("click", function(){
     clearInterval(timer);
-    $("step-code").classList.add("hidden");
-    $("step-email").classList.remove("hidden");
+    show("step-email");
     $("email").focus(); say("");
   });
   $("email").addEventListener("keydown", e => { if (e.key === "Enter") sendCode(); });

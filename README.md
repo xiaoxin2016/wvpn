@@ -19,6 +19,7 @@
 - 目标站点自签名证书由用户确认，确认后按指纹固定信任。
 - 会话默认 1 小时未使用即失效，页面自动续期；来源 IP 是否透传给目标站点可在后台开关。
 - 按站点附加请求头（如访问 `test.corp.com` 时加 `test-env: dev`），在后台配置，即时生效。
+- Passkey 登录（子域名模式）：每台设备一个、可加备注，增删需邮件验证码；配置后只能用 Passkey 登录，必要时由运维掌握的 magic word 退回邮箱验证码。
 
 ## 部署
 
@@ -109,7 +110,7 @@ WebSocket 需要 `proxy_http_version` 到 `proxy_read_timeout` 这四行，细�
 
 | | |
 | --- | --- |
-| [配置](docs/configuration.md) | 命令行参数、初始化、邮件发送、访问策略、附加请求头、登录与权限 |
+| [配置](docs/configuration.md) | 命令行参数、初始化、邮件发送、访问策略、附加请求头、登录与权限、Passkey |
 | [URL 模式](docs/url-modes.md) | 路径 / 加密路径 / 子域名三种形态，泛域名与前置代理 |
 | [站点兼容性](docs/compatibility.md) | Cookie 与单点登录、不带 Cookie 的接口请求、回跳地址还原、运行期改写、WebSocket、自签名证书 |
 | [安全须知](docs/security.md) | 部署前请读完 |
