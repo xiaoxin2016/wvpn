@@ -214,7 +214,10 @@ type Manager struct {
 	registrations map[string]*ceremony
 	// fallbacks are browsers that reopened e-mail sign-in with the magic
 	// word, by ticket.
-	fallbacks map[string]time.Time
+	fallbacks map[string]fallbackTicket
+	// wordHits counts what the failure page sends while someone types on it,
+	// one request per key, by IP.
+	wordHits map[string][]time.Time
 
 	tmplLogin   *template.Template
 	tmplAdmin   *template.Template
@@ -300,7 +303,8 @@ func New(opts Options) (*Manager, error) {
 		passkeys:      passkeys,
 		logins:        map[string]*ceremony{},
 		registrations: map[string]*ceremony{},
-		fallbacks:     map[string]time.Time{},
+		fallbacks:     map[string]fallbackTicket{},
+		wordHits:      map[string][]time.Time{},
 		tmplAccount:   account,
 		setupOpen:     opts.SetupToken != "" && len(opts.Store.Get().Admins) == 0,
 		stop:          make(chan struct{}),
@@ -349,11 +353,13 @@ func (m *Manager) sweep() {
 			delete(m.codes, email)
 		}
 	}
-	for ip, hits := range m.ipHits {
-		if kept := trimHits(hits, now.Add(-rateWindow)); len(kept) == 0 {
-			delete(m.ipHits, ip)
-		} else {
-			m.ipHits[ip] = kept
+	for _, table := range []map[string][]time.Time{m.ipHits, m.wordHits} {
+		for ip, hits := range table {
+			if kept := trimHits(hits, now.Add(-rateWindow)); len(kept) == 0 {
+				delete(table, ip)
+			} else {
+				table[ip] = kept
+			}
 		}
 	}
 	for id, c := range m.logins {
@@ -366,8 +372,8 @@ func (m *Manager) sweep() {
 			delete(m.registrations, tok)
 		}
 	}
-	for t, until := range m.fallbacks {
-		if now.After(until) {
+	for t, f := range m.fallbacks {
+		if now.After(f.until) {
 			delete(m.fallbacks, t)
 		}
 	}
@@ -614,16 +620,18 @@ func trimHits(hits []time.Time, cutoff time.Time) []time.Time {
 }
 
 // rateLimited records one hit for ip and reports whether it is over budget.
-func (m *Manager) rateLimited(ip string) bool {
+func (m *Manager) rateLimited(ip string) bool { return m.limited(m.ipHits, ip, rateBurst) }
+
+func (m *Manager) limited(table map[string][]time.Time, ip string, burst int) bool {
 	now := m.now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	hits := trimHits(m.ipHits[ip], now.Add(-rateWindow))
-	if len(hits) >= rateBurst {
-		m.ipHits[ip] = hits
+	hits := trimHits(table[ip], now.Add(-rateWindow))
+	if len(hits) >= burst {
+		table[ip] = hits
 		return true
 	}
-	m.ipHits[ip] = append(hits, now)
+	table[ip] = append(hits, now)
 	return false
 }
 
@@ -701,49 +709,59 @@ func (m *Manager) handleRequestCode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	now := m.now()
-	m.mu.Lock()
-	if c, ok := m.codes[email]; ok && now.Sub(c.sentAt) < m.opts.ResendInterval {
-		wait := int((m.opts.ResendInterval - now.Sub(c.sentAt)).Seconds())
-		m.mu.Unlock()
-		// Same shape as the success response: whether an address exists must not
-		// be observable from here.
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "resend_after": wait})
-		return
-	}
-	m.mu.Unlock()
-
-	allowed := m.store.Allowed(email)
-	if allowed && m.codeWithheld(email, r) {
+	if m.store.Allowed(email) && m.codeWithheld(email, r) {
 		// A passkey account signs in with its passkey. The answer is the same
 		// as for an address that may not sign in at all, so it says nothing
 		// about which kind this one is.
 		m.log.Printf("auth: no code for %s from %s: the account signs in with a passkey", email, m.clientIP(r))
-	} else if allowed {
-		code, err := newCode()
-		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "服务暂时不可用"})
-			return
-		}
-		m.mu.Lock()
-		m.codes[email] = &codeState{
-			hash:    hashCode(email, code),
-			expires: now.Add(m.opts.CodeTTL),
-			sentAt:  now,
-		}
-		m.mu.Unlock()
-		// Delivery can be slow; doing it off the request also keeps the response
-		// time from telling an attacker whether mail was actually sent.
-		go m.deliver(email, code)
-	} else {
-		m.log.Printf("auth: rejected sign-in attempt for %s from %s", email, m.clientIP(r))
+		writeJSON(w, http.StatusOK, m.codeAnswer(int(m.opts.ResendInterval.Seconds())))
+		return
 	}
+	writeJSON(w, http.StatusOK, m.codeAnswer(m.offerCode(email, m.clientIP(r))))
+}
 
-	writeJSON(w, http.StatusOK, map[string]any{
+// codeAnswer is the response to every request for a sign-in code, whether one
+// was sent or not.
+func (m *Manager) codeAnswer(resendAfter int) map[string]any {
+	return map[string]any{
 		"ok":           true,
-		"resend_after": int(m.opts.ResendInterval.Seconds()),
+		"resend_after": resendAfter,
 		"expires_in":   int(m.opts.CodeTTL.Seconds()),
-	})
+	}
+}
+
+// offerCode mails a sign-in code to an address that may sign in, unless one
+// went out too recently, and says how long until another may be asked for.
+// Whether the address may sign in is not observable from what it returns.
+func (m *Manager) offerCode(email, ip string) (resendAfter int) {
+	now := m.now()
+	m.mu.Lock()
+	if c, ok := m.codes[email]; ok && now.Sub(c.sentAt) < m.opts.ResendInterval {
+		m.mu.Unlock()
+		return int((m.opts.ResendInterval - now.Sub(c.sentAt)).Seconds())
+	}
+	m.mu.Unlock()
+
+	if !m.store.Allowed(email) {
+		m.log.Printf("auth: rejected sign-in attempt for %s from %s", email, ip)
+		return int(m.opts.ResendInterval.Seconds())
+	}
+	code, err := newCode()
+	if err != nil {
+		m.log.Printf("auth: generating a code: %v", err)
+		return int(m.opts.ResendInterval.Seconds())
+	}
+	m.mu.Lock()
+	m.codes[email] = &codeState{
+		hash:    hashCode(email, code),
+		expires: now.Add(m.opts.CodeTTL),
+		sentAt:  now,
+	}
+	m.mu.Unlock()
+	// Delivery can be slow; doing it off the request also keeps the response
+	// time from telling an attacker whether mail was actually sent.
+	go m.deliver(email, code)
+	return int(m.opts.ResendInterval.Seconds())
 }
 
 func (m *Manager) deliver(email, code string) {
@@ -782,7 +800,7 @@ func (m *Manager) handleVerify(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "验证码不正确或已过期"})
 		return
 	}
-	ticket, reopened := m.fallbackOpen(r)
+	ticket, reopened := m.fallbackOpen(r, email)
 
 	now := m.now()
 	m.mu.Lock()
@@ -821,6 +839,7 @@ func (m *Manager) handleVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.SetCookie(w, m.cookie(s.token, m.sessionTTL()))
+	m.rememberAccount(w, r, email)
 	if s.Admin {
 		// The gateway has now been shown to work end to end, so the one-time
 		// setup link can stop working.

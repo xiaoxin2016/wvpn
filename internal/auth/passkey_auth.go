@@ -3,6 +3,7 @@ package auth
 import (
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,9 +24,11 @@ import (
 // When a passkey cannot be used — a lost phone, a new computer — the page says
 // only that the sign-in failed. Typed on that page, with nothing on screen to
 // type into, the operator's magic word reopens e-mail sign-in for that browser
-// for a few minutes. It does not sign anyone in: the code still has to arrive
-// at the account's mailbox. It only lifts the passkey-only rule, for someone
-// who knows a word the operator handed out.
+// for a few minutes: the moment the last letter is typed, a code goes to the
+// account this browser last signed in to, and the page asks for it. It does not
+// sign anyone in: the code still has to arrive at the account's mailbox. It
+// only lifts the passkey-only rule, for someone who knows a word the operator
+// handed out.
 //
 // Passkeys exist only under the sub-domain URL mode. Under the path modes every
 // proxied page shares the sign-in page's origin, so any site behind the gateway
@@ -41,6 +44,16 @@ const (
 	maxPending = 5000
 
 	fallbackCookie = "wvfb"
+	// accountCookie remembers, by its passkey user handle, which account this
+	// browser signs in to, so the magic word knows where to send the code.
+	accountCookie    = "wvpk"
+	accountCookieTTL = 400 * 24 * time.Hour
+	// wordBurst bounds what the failure page may send per IP in a rate
+	// window. It sends one request per key pressed, so the budget is in keys,
+	// not attempts; each request still tests a single candidate.
+	wordBurst = 200
+	// maxTyped bounds how much of what was typed the page sends.
+	maxTyped = 256
 	// passkeyDenied is all a failed passkey sign-in is told, whatever failed.
 	passkeyDenied = "登录失败：您没有权限登录，请检查确认 Passkey 状态。"
 )
@@ -146,7 +159,13 @@ func (m *Manager) handlePasskeyVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Whatever went wrong, the page learns only that it did; the log says why.
+	// If the authenticator named an account, this browser remembers it, so
+	// the magic word can send that account its code.
+	tried := ""
 	deny := func(why string) {
+		if tried != "" {
+			m.rememberAccount(w, r, tried)
+		}
 		m.log.Printf("auth: passkey sign-in refused from %s: %s", ip, why)
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": passkeyDenied})
 	}
@@ -169,6 +188,9 @@ func (m *Manager) handlePasskeyVerify(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		deny("unreadable response: " + protocolDetail(err))
 		return
+	}
+	if u, ok := m.passkeys.byHandle(parsed.Response.UserHandle); ok {
+		tried = u.email
 	}
 	user, cred, err := rp.ValidatePasskeyLogin(func(_, handle []byte) (webauthn.User, error) {
 		u, ok := m.passkeys.byHandle(handle)
@@ -205,6 +227,7 @@ func (m *Manager) handlePasskeyVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.SetCookie(w, m.cookie(s.token, m.sessionTTL()))
+	m.rememberAccount(w, r, email)
 	if s.Admin {
 		m.closeSetup()
 	}
@@ -241,13 +264,71 @@ func (m *Manager) magicWord() (string, bool) {
 	return word, word != ""
 }
 
-type fallbackRequest struct {
-	Word string `json:"word"`
+// fallbackTicket is a browser that typed the magic word. When the browser was
+// known to sign in to an account, the ticket opens e-mail sign-in for that
+// account alone.
+type fallbackTicket struct {
+	until time.Time
+	email string
 }
 
-// handleFallback checks a magic word. The page sends whatever was typed and
-// shows nothing either way; only a match changes anything, by opening e-mail
-// sign-in for this browser.
+// rememberAccount tells this browser which passkey account it signs in to.
+// The cookie holds the account's passkey user handle — random, not the
+// address — and only the sign-in endpoints ever see it.
+func (m *Manager) rememberAccount(w http.ResponseWriter, r *http.Request, email string) {
+	handle, ok := m.passkeys.handleOf(email)
+	if !ok {
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     accountCookie,
+		Value:    base64.RawURLEncoding.EncodeToString(handle),
+		Path:     "/auth/",
+		HttpOnly: true,
+		Secure:   m.opts.Secure || m.requestScheme(r) == "https",
+		SameSite: http.SameSiteStrictMode,
+		MaxAge:   int(accountCookieTTL.Seconds()),
+	})
+}
+
+// rememberedAccount is the passkey account this browser signs in to, if any.
+func (m *Manager) rememberedAccount(r *http.Request) (string, bool) {
+	c, err := r.Cookie(accountCookie)
+	if err != nil || c.Value == "" {
+		return "", false
+	}
+	handle, err := base64.RawURLEncoding.DecodeString(c.Value)
+	if err != nil {
+		return "", false
+	}
+	u, ok := m.passkeys.byHandle(handle)
+	if !ok {
+		return "", false
+	}
+	return u.email, true
+}
+
+type fallbackRequest struct {
+	// Typed is what has been typed on the failure page so far. The page sends
+	// it after every key, so the word takes effect the moment it is complete.
+	Typed string `json:"typed"`
+}
+
+// endsWith reports, in time that depends only on the lengths, whether typed
+// ends with word.
+func endsWith(typed, word string) bool {
+	if len(typed) < len(word) {
+		return false
+	}
+	a, b := sha256.Sum256([]byte(typed[len(typed)-len(word):])), sha256.Sum256([]byte(word))
+	return subtle.ConstantTimeCompare(a[:], b[:]) == 1
+}
+
+// handleFallback watches for the magic word. The failure page sends what has
+// been typed after every key and shows nothing either way. Once it ends with
+// the word, e-mail sign-in opens for this browser, and if the browser is known
+// to sign in to an account, a code goes to that account at once and the page
+// moves straight to asking for it.
 func (m *Manager) handleFallback(w http.ResponseWriter, r *http.Request) {
 	if !sameOrigin(r) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"ok": false})
@@ -259,15 +340,18 @@ func (m *Manager) handleFallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ip := m.clientIP(r)
-	if m.rateLimited(ip) {
-		writeJSON(w, http.StatusTooManyRequests, map[string]any{"ok": false})
+	if m.limited(m.wordHits, ip, wordBurst) {
+		m.log.Printf("auth: magic word guesses from %s are over the limit", ip)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false})
 		return
 	}
+	typed := req.Typed
+	if len(typed) > maxTyped {
+		typed = typed[len(typed)-maxTyped:]
+	}
 	word, ok := m.magicWord()
-	typed := strings.TrimSpace(req.Word)
-	a, b := sha256.Sum256([]byte(typed)), sha256.Sum256([]byte(word))
-	if !ok || typed == "" || subtle.ConstantTimeCompare(a[:], b[:]) != 1 {
-		m.log.Printf("auth: e-mail fallback refused from %s", ip)
+	if !ok || !endsWith(typed, word) {
+		// Not logged: this is every key anyone presses on the failure page.
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false})
 		return
 	}
@@ -276,8 +360,12 @@ func (m *Manager) handleFallback(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false})
 		return
 	}
+	email, known := m.rememberedAccount(r)
 	m.mu.Lock()
-	m.fallbacks[ticket] = m.now().Add(fallbackTTL)
+	if prev, err := r.Cookie(fallbackCookie); err == nil {
+		delete(m.fallbacks, prev.Value) // the new ticket replaces it
+	}
+	m.fallbacks[ticket] = fallbackTicket{until: m.now().Add(fallbackTTL), email: email}
 	m.mu.Unlock()
 	http.SetCookie(w, &http.Cookie{
 		Name:     fallbackCookie,
@@ -288,22 +376,34 @@ func (m *Manager) handleFallback(w http.ResponseWriter, r *http.Request) {
 		SameSite: http.SameSiteStrictMode,
 		MaxAge:   int(fallbackTTL.Seconds()),
 	})
-	m.log.Printf("auth: e-mail sign-in opened with the magic word from %s", ip)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	if !known {
+		// A browser that never signed in with a passkey: the page asks for
+		// the address, as for any e-mail sign-in.
+		m.log.Printf("auth: e-mail sign-in opened with the magic word from %s", ip)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return
+	}
+	m.log.Printf("auth: e-mail sign-in opened with the magic word for %s from %s", email, ip)
+	out := m.codeAnswer(m.offerCode(email, ip))
+	out["email"] = email
+	writeJSON(w, http.StatusOK, out)
 }
 
 // fallbackOpen reports whether this browser has opened e-mail sign-in with the
-// magic word, and returns the ticket that did it.
-func (m *Manager) fallbackOpen(r *http.Request) (string, bool) {
+// magic word, for email, and returns the ticket that did it.
+func (m *Manager) fallbackOpen(r *http.Request, email string) (string, bool) {
 	c, err := r.Cookie(fallbackCookie)
 	if err != nil || c.Value == "" {
 		return "", false
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	until, ok := m.fallbacks[c.Value]
-	if !ok || m.now().After(until) {
+	f, ok := m.fallbacks[c.Value]
+	if !ok || m.now().After(f.until) {
 		delete(m.fallbacks, c.Value)
+		return "", false
+	}
+	if f.email != "" && f.email != email {
 		return "", false
 	}
 	return c.Value, true
@@ -324,7 +424,7 @@ func (m *Manager) codeWithheld(email string, r *http.Request) bool {
 	if !m.passkeys.has(email) {
 		return false
 	}
-	_, open := m.fallbackOpen(r)
+	_, open := m.fallbackOpen(r, email)
 	return !open
 }
 
@@ -634,6 +734,7 @@ func (m *Manager) handleRegisterFinish(w http.ResponseWriter, r *http.Request, s
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
+	m.rememberAccount(w, r, s.Email)
 	m.log.Printf("auth: %s added passkey %q from %s", s.Email, note, m.clientIP(r))
 	writeJSON(w, http.StatusOK, m.passkeyState(s))
 }

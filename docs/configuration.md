@@ -296,9 +296,15 @@ origin 200 http://eiop.corp.com/uopsLogin/uopsLogin.do
 - 被移出「允许登录」名单的账号，Passkey 同样登不进来。签名计数器倒退（疑似克隆的认证器）一律拒绝。
 
 **Passkey 用不了时（设备丢失、换了电脑）**：页面只显示「登录失败——您没有权限登录，请检查确认 Passkey 状态。」在这个页面上**直接敲 magic
-word 再按回车**——页面上没有输入框、不回显，敲错什么也不会发生——这台浏览器就会在 10 分钟内重新开放
-邮箱验证码登录，**仍然要收到验证码才能登录**，用一次即失效。magic word 不放行任何人，只解除「只能用
-Passkey」这条限制。
+word，不用按回车**——页面上没有输入框、不回显，敲错什么也不会发生。敲下最后一个字符的那一刻，网关就给
+这台浏览器所登录的账号发出邮箱验证码，页面直接进入「输入验证码」界面，不用再填邮箱。**仍然要收到验证码才能登录**，
+用一次即失效；在此期间（10 分钟）这台浏览器只对这一个账号开放邮箱验证码登录。magic word 不放行任何人，只解除
+「只能用 Passkey」这条限制。
+
+「这台浏览器登录的账号」来自一个只记账号 Passkey 用户句柄（随机值，不是邮箱）的 HttpOnly cookie（`wvpk`，
+仅 `/auth/` 路径可见，400 天）。用 Passkey 登录过、在这台浏览器上添加过 Passkey，或者刚刚在这里试过一个仍属于某账号的
+Passkey，都会留下它。从没在这台浏览器上用过 Passkey 的（例如换了新电脑）无从得知是哪个账号：敲完 magic word 后
+页面转到邮箱表单，填写邮箱后照常发码。
 
 magic word 是 `magic.txt` 的内容（首尾空白不算），每次比对时现读，改文件即时生效：
 
@@ -311,8 +317,11 @@ chmod 600 /opt/webvpn/magic.txt
 需要输入法的字符敲不进去；启动时发现这类字符会在日志里提示。
 
 文件不存在或为空，等于关闭这条退路：已配置 Passkey 的账号只能用 Passkey。启动时文件缺失或权限过宽会在
-日志里提示。比对用常量时间，受来源 IP 限流约束；对与错都写日志（`e-mail fallback refused` /
-`e-mail sign-in opened with the magic word`），之后的登录记为 `signed in by e-mail code after the magic word`。
+日志里提示。失败页每按一个键就把已敲的内容发给网关比对结尾（常量时间），这部分按键有单独的限流（每个来源 IP
+每 15 分钟 200 次，每次只检验一个候选，不占用登录接口的限流）；因此 **magic word 请用足够长的随机串**。
+逐键的比对不写日志，命中和超限会写（`e-mail sign-in opened with the magic word for …` /
+`magic word guesses from … are over the limit`），之后的登录记为 `signed in by e-mail code after the magic word`。
+重复敲 magic word 不会绕过重发间隔。
 
 管理员后台目前看不到、也删不了用户的 Passkey。用户丢了全部设备时，用 magic word + 邮箱验证码登录后，
 在账号安全页删掉丢失的设备即可；也可以由运维直接编辑 `webvpn-passkeys.json`。

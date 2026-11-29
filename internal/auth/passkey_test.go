@@ -284,6 +284,26 @@ func (rig *passkeyRig) passkeySignIn(t *testing.T, c *http.Client, a *softAuthen
 	})
 }
 
+// typeOn types on the failure page the way the page sends it: what has been
+// typed so far, after every key. Nothing may happen before the last key; what
+// the last one gets back is returned.
+func (rig *passkeyRig) typeOn(t *testing.T, c *http.Client, text string) map[string]any {
+	t.Helper()
+	keys := []rune(text)
+	var out map[string]any
+	for i := range keys {
+		var status int
+		status, out = rig.call(t, c, "POST", "/auth/fallback", map[string]string{"typed": string(keys[:i+1])})
+		if status != http.StatusOK {
+			t.Fatalf("typing %q: %d %v", string(keys[:i+1]), status, out)
+		}
+		if i < len(keys)-1 && out["ok"] != false {
+			t.Fatalf("something happened at %q, before the word was complete: %v", string(keys[:i+1]), out)
+		}
+	}
+	return out
+}
+
 func whoAmI(t *testing.T, rig *passkeyRig, c *http.Client) string {
 	t.Helper()
 	_, out := rig.call(t, c, "GET", "/", nil)
@@ -428,19 +448,21 @@ func TestPasskeyAccountsSignInOnlyWithThePasskey(t *testing.T) {
 	rig.noMail(t)
 
 	// The wrong word: nothing happens, and nothing says so.
-	status, out = rig.call(t, stranger, "POST", "/auth/fallback", map[string]string{"word": "open sesame"})
-	if status != http.StatusOK || out["ok"] != false {
-		t.Errorf("wrong word: %d %v", status, out)
+	if out := rig.typeOn(t, stranger, "open sesame"); out["ok"] != false {
+		t.Errorf("wrong word: %v", out)
 	}
 	rig.call(t, stranger, "POST", "/auth/code", map[string]string{"email": "alice"})
 	rig.noMail(t)
 
-	// The right one, surrounding space and all, opens e-mail sign-in for this
-	// browser — but only through the mailbox.
-	status, out = rig.call(t, stranger, "POST", "/auth/fallback", map[string]string{"word": " open sesame 芝麻开门 "})
-	if status != http.StatusOK || out["ok"] != true {
-		t.Fatalf("right word: %d %v", status, out)
+	// The right one, after whatever was typed before it, opens e-mail sign-in
+	// for this browser — but only through the mailbox. This browser has never
+	// signed in to a passkey account, so the gateway cannot tell whose code to
+	// send: the page is to ask for the address.
+	out = rig.typeOn(t, stranger, "xx open sesame 芝麻开门")
+	if out["ok"] != true || out["email"] != nil {
+		t.Fatalf("right word: %v", out)
 	}
+	rig.noMail(t)
 	if status, _ := rig.call(t, newClient(), "POST", "/auth/code", map[string]string{"email": "alice"}); status != http.StatusOK {
 		t.Fatal("unexpected status")
 	}
@@ -474,14 +496,16 @@ func TestMagicWordFileGoneClosesTheWayBack(t *testing.T) {
 	}
 	c := newClient()
 	for _, word := range []string{"open sesame 芝麻开门", "", " "} {
-		if _, out := rig.call(t, c, "POST", "/auth/fallback", map[string]string{"word": word}); out["ok"] != false {
+		if _, out := rig.call(t, c, "POST", "/auth/fallback", map[string]string{"typed": word}); out["ok"] != false {
 			t.Errorf("word %q opened e-mail sign-in with no magic file", word)
 		}
 	}
 	// An empty file is the same as none.
 	os.WriteFile(rig.magic, []byte("\n  \n"), 0o600)
-	if _, out := rig.call(t, c, "POST", "/auth/fallback", map[string]string{"word": ""}); out["ok"] != false {
-		t.Error("an empty magic file matched an empty word")
+	for _, word := range []string{"", "x"} {
+		if _, out := rig.call(t, c, "POST", "/auth/fallback", map[string]string{"typed": word}); out["ok"] != false {
+			t.Errorf("an empty magic file matched %q", word)
+		}
 	}
 }
 
@@ -651,4 +675,98 @@ func mustRead(t *testing.T, path string) string {
 		t.Fatal(err)
 	}
 	return string(data)
+}
+
+// On a browser that signs in to a passkey account, the magic word sends that
+// account its code the moment its last letter is typed: no Enter, no address.
+func TestMagicWordSendsTheCodeAtOnce(t *testing.T) {
+	rig := newPasskeyRig(t)
+	owner := newClient()
+	rig.signInByCode(t, owner, "alice")
+	phone := newSoftAuthenticator(t)
+	rig.addPasskey(t, owner, phone, "phone")
+
+	laptop := newClient()
+	if status, out := rig.passkeySignIn(t, laptop, phone); status != http.StatusOK {
+		t.Fatalf("passkey sign-in: %d %v", status, out)
+	}
+	logout, _ := http.NewRequest("GET", rig.srv.URL+"/logout", nil)
+	logout.Host = testPortal
+	laptop.Do(logout)
+
+	// Bob has a passkey too, on a browser of his own.
+	bob := newClient()
+	rig.signInByCode(t, bob, "bob")
+	rig.addPasskey(t, bob, newSoftAuthenticator(t), "bob's")
+
+	// The phone is lost; another device has no passkey for the gateway.
+	if status, _ := rig.passkeySignIn(t, laptop, newSoftAuthenticator(t)); status != http.StatusUnauthorized {
+		t.Fatal("an unknown passkey signed in")
+	}
+	out := rig.typeOn(t, laptop, "open sesame 芝麻开门")
+	if out["ok"] != true || out["email"] != "alice@corp.test" || out["resend_after"] == nil {
+		t.Fatalf("the word did not go straight to the code: %v", out)
+	}
+	sent := rig.mail(t)
+	if sent[0] != "alice@corp.test" {
+		t.Fatalf("the code went to %s", sent[0])
+	}
+	code := codeRe.FindStringSubmatch(sent[2])[1]
+
+	// The browser was opened for Alice alone.
+	rig.call(t, laptop, "POST", "/auth/code", map[string]string{"email": "bob"})
+	rig.noMail(t)
+	// Typing on is not another word: no second code.
+	rig.typeOn(t, laptop, "open sesame 芝麻开门")
+	rig.noMail(t)
+
+	if status, out := rig.call(t, laptop, "POST", "/auth/verify", map[string]string{"email": "alice@corp.test", "code": code}); status != http.StatusOK {
+		t.Fatalf("signing in with the code: %d %v", status, out)
+	}
+	if got := whoAmI(t, rig, laptop); got != "hello alice@corp.test" {
+		t.Errorf("signed in as %q", got)
+	}
+}
+
+// A browser that never signed in still learns whose passkey it tried, if the
+// authenticator said: a passkey removed from the account, with the account
+// still holding another, sends the account its code.
+func TestMagicWordFollowsTheRefusedPasskey(t *testing.T) {
+	rig := newPasskeyRig(t)
+	owner := newClient()
+	rig.signInByCode(t, owner, "alice")
+	old := newSoftAuthenticator(t)
+	rig.addPasskey(t, owner, old, "old")
+	rig.addPasskey(t, owner, newSoftAuthenticator(t), "new")
+	if err := rig.m.passkeys.remove("alice@corp.test", rig.m.passkeys.list("alice@corp.test")[0].ID); err != nil {
+		t.Fatal(err)
+	}
+
+	fresh := newClient()
+	if status, _ := rig.passkeySignIn(t, fresh, old); status != http.StatusUnauthorized {
+		t.Fatal("a removed passkey signed in")
+	}
+	if out := rig.typeOn(t, fresh, "open sesame 芝麻开门"); out["email"] != "alice@corp.test" {
+		t.Fatalf("the word did not send Alice's code: %v", out)
+	}
+	if sent := rig.mail(t); sent[0] != "alice@corp.test" {
+		t.Fatalf("the code went to %s", sent[0])
+	}
+}
+
+// What the failure page sends has a budget of its own, in keys: typing uses
+// none of the sign-in budget, and guessing runs out.
+func TestTypingOnTheFailurePageIsRateLimited(t *testing.T) {
+	rig := newPasskeyRig(t)
+	c := newClient()
+	for i := 0; i < wordBurst; i++ {
+		rig.call(t, c, "POST", "/auth/fallback", map[string]string{"typed": "guess"})
+	}
+	if status, _ := rig.call(t, c, "POST", "/auth/code", map[string]string{"email": "bob"}); status != http.StatusOK {
+		t.Errorf("typing used up the sign-in budget: %d", status)
+	}
+	rig.mail(t)
+	if _, out := rig.call(t, c, "POST", "/auth/fallback", map[string]string{"typed": "open sesame 芝麻开门"}); out["ok"] != false {
+		t.Errorf("the word still worked over the limit: %v", out)
+	}
 }

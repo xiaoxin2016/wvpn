@@ -166,6 +166,17 @@ func (s *passkeyStore) user(email string) (*passkeyUser, error) {
 	return a.view(email), nil
 }
 
+// handleOf returns the user handle of an account that has a passkey.
+func (s *passkeyStore) handleOf(email string) ([]byte, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a := s.accounts[email]
+	if a == nil || len(a.Keys) == 0 {
+		return nil, false
+	}
+	return append([]byte(nil), a.Handle...), true
+}
+
 // byHandle finds the account a discoverable credential belongs to.
 func (s *passkeyStore) byHandle(handle []byte) (*passkeyUser, bool) {
 	s.mu.Lock()
