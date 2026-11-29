@@ -1,0 +1,372 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>账号安全</title>
+<style>
+  :root{
+    color-scheme: light dark;
+    --bg:#f4f5f7; --card:#ffffff; --border:#e3e6ec; --line:#eef0f4;
+    --fg:#151a23; --muted:#6b7280; --faint:#9aa1ad;
+    --accent:#3b5bdb; --accent-fg:#fff; --accent-soft:#eef1fd;
+    --danger:#c0392f; --danger-soft:#fdeeec; --ok:#1d7a4c; --ok-soft:#e8f5ee;
+    --warn:#8a5a00; --warn-soft:#fff6e0;
+    --radius:14px; --shadow:0 1px 2px rgba(16,24,40,.04), 0 10px 28px -14px rgba(16,24,40,.16);
+  }
+  @media (prefers-color-scheme: dark){
+    :root{
+      --bg:#0b0d12; --card:#141821; --border:#232a37; --line:#1c2230;
+      --fg:#e8eaf0; --muted:#9aa3b2; --faint:#6b7484;
+      --accent:#6b87f0; --accent-fg:#0b0d12; --accent-soft:#1a2133;
+      --danger:#ef7a70; --danger-soft:#2a1b1a; --ok:#5ac08a; --ok-soft:#14261c;
+      --warn:#e8b75a; --warn-soft:#2a2213;
+      --shadow:0 1px 2px rgba(0,0,0,.4), 0 18px 36px -20px rgba(0,0,0,.7);
+    }
+  }
+  *{box-sizing:border-box}
+  body{margin:0; background:var(--bg); color:var(--fg);
+       font:15px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+            "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", Roboto, sans-serif;
+       -webkit-font-smoothing:antialiased}
+  header{position:sticky; top:0; z-index:5; background:color-mix(in srgb, var(--bg) 88%, transparent);
+         backdrop-filter:saturate(180%) blur(12px); border-bottom:1px solid var(--border)}
+  .bar{max-width:880px; margin:0 auto; padding:13px 22px; display:flex; align-items:center; gap:14px}
+  .bar h1{margin:0; font-size:15px; font-weight:620}
+  .bar .spacer{flex:1}
+  .who{color:var(--muted); font-size:13px}
+  a.btn, button.btn{font:inherit; font-size:13px; padding:6px 12px; border-radius:9px; cursor:pointer;
+    border:1px solid var(--border); background:var(--card); color:var(--fg); text-decoration:none}
+  a.btn:hover, button.btn:hover{border-color:var(--accent); color:var(--accent)}
+  button.btn[disabled]{opacity:.5; cursor:not-allowed}
+  main{max-width:880px; margin:0 auto; padding:26px 22px 60px; display:grid; gap:20px}
+  section{background:var(--card); border:1px solid var(--border); border-radius:var(--radius);
+          box-shadow:var(--shadow); padding:22px}
+  h2{margin:0 0 4px; font-size:15px; font-weight:620}
+  .hint{margin:0 0 16px; color:var(--muted); font-size:13px}
+  .notice{margin:0 0 16px; padding:10px 12px; border-radius:10px; font-size:13px;
+          background:var(--accent-soft); color:var(--accent)}
+  .notice.warn{background:var(--warn-soft); color:var(--warn)}
+  .notice.ok{background:var(--ok-soft); color:var(--ok)}
+  label{display:block; font-size:12.5px; font-weight:560; color:var(--muted); margin:0 0 7px}
+  input[type=text]{width:100%; border:1px solid var(--border); border-radius:10px; background:var(--bg);
+    color:var(--fg); font:inherit; padding:9px 12px; outline:0}
+  input[type=text]:focus{border-color:var(--accent); box-shadow:0 0 0 3px var(--accent-soft)}
+  #code{letter-spacing:.3em; font-variant-numeric:tabular-nums; max-width:160px; text-align:center}
+  .inline{display:flex; gap:10px; align-items:center; flex-wrap:wrap}
+  .inline input{flex:1 1 220px}
+  button.primary{padding:9px 18px; border:0; border-radius:10px; background:var(--accent);
+    color:var(--accent-fg); font:inherit; font-weight:600; cursor:pointer; white-space:nowrap}
+  button.primary[disabled]{opacity:.5; cursor:not-allowed}
+  .msg{font-size:13px; color:var(--muted); min-height:20px; margin-top:10px}
+  .msg.err{color:var(--danger)} .msg.ok{color:var(--ok)}
+  table{width:100%; border-collapse:collapse; font-size:13.5px}
+  th{text-align:left; font-weight:560; color:var(--muted); font-size:12.5px; padding:0 10px 9px;
+     border-bottom:1px solid var(--line)}
+  td{padding:11px 10px; border-bottom:1px solid var(--line); vertical-align:middle}
+  tr:last-child td{border-bottom:0}
+  td.actions{white-space:nowrap; text-align:right}
+  td.actions button + button{margin-left:6px}
+  .tag{display:inline-block; font-size:11px; padding:2px 7px; border-radius:999px;
+       background:var(--accent-soft); color:var(--accent)}
+  .note-empty{color:var(--faint)}
+  button.danger{color:var(--danger)}
+  button.danger:hover{border-color:var(--danger); color:var(--danger)}
+  .empty{color:var(--faint); font-size:13px; padding:14px 2px}
+  .wrap{overflow-x:auto}
+  .step{border-top:1px solid var(--line); margin-top:18px; padding-top:18px}
+  .confirm-what{margin:0 0 12px; font-weight:620; font-size:14.5px}
+</style>
+</head>
+<body data-me="{{.Email}}">
+<header>
+  <div class="bar">
+    <h1>账号安全</h1>
+    <span class="spacer"></span>
+    <span class="who">{{.Email}}</span>
+    <a class="btn" href="/">返回门户</a>
+    {{if .Admin}}<a class="btn" href="/admin">访问控制</a>{{end}}
+    <a class="btn" href="/logout">退出</a>
+  </div>
+</header>
+
+<main>
+  <section>
+    <h2>Passkey</h2>
+    <p class="hint">用设备的指纹、面容或 PIN 登录，不需要邮箱验证码。可以给不同的设备分别添加，并加上备注区分。</p>
+    <p class="notice" id="unavailable" hidden></p>
+    <p class="notice warn" id="only-passkey" hidden>添加第一个 Passkey 之后，这个账号将<strong>只能用 Passkey 登录</strong>，邮箱验证码登录随之关闭。建议至少在两台设备上各添加一个，以免设备丢失后无法登录。</p>
+
+    <div class="wrap"><table>
+      <thead><tr><th>备注</th><th>类型</th><th>添加时间</th><th>最近使用</th><th></th></tr></thead>
+      <tbody id="rows"></tbody>
+    </table></div>
+    <p class="empty" id="none" hidden>还没有添加 Passkey。</p>
+
+    <div class="step" id="add-box">
+      <label for="note">新 Passkey 的备注</label>
+      <div class="inline">
+        <input type="text" id="note" maxlength="40" placeholder="例如：办公室电脑、iPhone、YubiKey" spellcheck="false">
+        <button class="primary" id="add" type="button">添加 Passkey</button>
+      </div>
+      <p class="hint" style="margin:8px 0 0">每次新增或删除 Passkey，都需要一个新的邮件验证码确认。</p>
+    </div>
+
+    <div class="step" id="confirm-box" hidden>
+      <p class="confirm-what" id="confirm-what"></p>
+      <p class="notice warn" id="confirm-warn" hidden></p>
+      <p class="hint" style="margin-bottom:10px">验证码将发送到 <b>{{.Email}}</b>，只能用于这一次操作。</p>
+      <div class="inline">
+        <button class="btn" id="send-code" type="button">发送验证码</button>
+        <input type="text" id="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="······">
+        <button class="primary" id="confirm" type="button">确认</button>
+        <button class="btn" id="cancel" type="button">取消</button>
+      </div>
+      <p class="msg" id="confirm-msg" role="status" aria-live="polite"></p>
+    </div>
+    <p class="msg" id="result-msg" role="status" aria-live="polite"></p>
+  </section>
+</main>
+
+<script>
+(function(){
+  const $ = (id) => document.getElementById(id);
+  let state = {passkeys: [], available: false};
+  // The change waiting for its e-mail code: {action:"add", note} or
+  // {action:"delete", id, note}.
+  let pending = null;
+  let resendTimer = null;
+
+  function say(el, text, kind){ el.textContent = text || ""; el.className = "msg" + (kind ? " " + kind : ""); }
+  const fmt = (iso) => { if (!iso) return "-"; const d = new Date(iso);
+    return isNaN(d) ? "-" : d.toLocaleString(undefined, {hour12:false, year:"numeric", month:"2-digit", day:"2-digit", hour:"2-digit", minute:"2-digit"}); };
+  const named = (note) => note ? "「" + note + "」" : "";
+
+  async function api(url, body){
+    const opts = {credentials: "same-origin", headers: {}};
+    if (body !== undefined){ opts.method = "POST"; opts.headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(body); }
+    const r = await fetch(url, opts);
+    let data = {}; try { data = await r.json(); } catch (e) {}
+    if (r.status === 401 && data.error === "unauthenticated"){ location.href = "/login?next=" + encodeURIComponent("/account"); }
+    return {status: r.status, data};
+  }
+
+  // ---- WebAuthn plumbing ---------------------------------------------------
+
+  const b64u = {
+    toBuf(s){ s = s.replace(/-/g, "+").replace(/_/g, "/"); while (s.length % 4) s += "=";
+      const bin = atob(s); const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i); return out.buffer; },
+    fromBuf(buf){ const bytes = new Uint8Array(buf); let bin = "";
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""); }
+  };
+
+  function creationOptions(o){
+    if (window.PublicKeyCredential && PublicKeyCredential.parseCreationOptionsFromJSON)
+      return PublicKeyCredential.parseCreationOptionsFromJSON(o);
+    const pk = Object.assign({}, o);
+    pk.challenge = b64u.toBuf(o.challenge);
+    pk.user = Object.assign({}, o.user, {id: b64u.toBuf(o.user.id)});
+    pk.excludeCredentials = (o.excludeCredentials || []).map(c => Object.assign({}, c, {id: b64u.toBuf(c.id)}));
+    return pk;
+  }
+
+  function attestationJSON(cred){
+    if (typeof cred.toJSON === "function") return cred.toJSON();
+    const r = cred.response;
+    return {
+      id: cred.id, rawId: b64u.fromBuf(cred.rawId), type: cred.type,
+      authenticatorAttachment: cred.authenticatorAttachment || undefined,
+      clientExtensionResults: cred.getClientExtensionResults ? cred.getClientExtensionResults() : {},
+      response: {
+        clientDataJSON: b64u.fromBuf(r.clientDataJSON),
+        attestationObject: b64u.fromBuf(r.attestationObject),
+        transports: r.getTransports ? r.getTransports() : []
+      }
+    };
+  }
+
+  const supported = !!(window.PublicKeyCredential && window.isSecureContext && navigator.credentials);
+
+  // ---- rendering ---------------------------------------------------------
+
+  function render(){
+    const tbody = $("rows");
+    tbody.innerHTML = "";
+    $("none").hidden = state.passkeys.length > 0;
+    $("only-passkey").hidden = state.passkeys.length > 0 || !state.available;
+    for (const p of state.passkeys){
+      const tr = document.createElement("tr");
+      const note = document.createElement("td");
+      if (p.note) note.textContent = p.note; else { note.textContent = "未备注"; note.className = "note-empty"; }
+      const kind = document.createElement("td");
+      const tag = document.createElement("span"); tag.className = "tag";
+      tag.textContent = p.synced ? "可同步" : "仅限本设备"; kind.appendChild(tag);
+      const created = document.createElement("td"); created.textContent = fmt(p.created);
+      const used = document.createElement("td"); used.textContent = fmt(p.last_used);
+      const act = document.createElement("td"); act.className = "actions";
+
+      const rename = document.createElement("button");
+      rename.className = "btn"; rename.type = "button"; rename.textContent = "修改备注";
+      rename.addEventListener("click", () => editNote(note, p));
+      const del = document.createElement("button");
+      del.className = "btn danger"; del.type = "button"; del.textContent = "删除";
+      del.disabled = !state.available || !supported;
+      del.addEventListener("click", () => open({action: "delete", id: p.id, note: p.note}));
+      act.append(rename, del);
+      tr.append(note, kind, created, used, act);
+      tbody.appendChild(tr);
+    }
+
+    if (!state.available || !supported){
+      $("unavailable").hidden = false;
+      $("unavailable").textContent = !state.available ? (state.reason || "当前部署不支持 Passkey。")
+        : "当前浏览器或连接不支持 Passkey（需要较新的浏览器，并通过 HTTPS 访问）。";
+      $("add-box").hidden = true; $("confirm-box").hidden = true;
+      return;
+    }
+    $("unavailable").hidden = true;
+    $("add-box").hidden = !!pending;
+  }
+
+  function apply(data){
+    if (!data || !data.ok) return;
+    state = {passkeys: data.passkeys || [], available: !!data.available, reason: data.reason};
+    render();
+  }
+
+  async function load(){ const {data} = await api("/account/api/passkeys"); apply(data); }
+
+  // ---- one change, one code -------------------------------------------------
+
+  function open(change){
+    pending = change;
+    say($("result-msg"), ""); say($("confirm-msg"), "");
+    $("confirm-what").textContent = change.action === "add"
+      ? "确认操作：新增 Passkey" + named(change.note)
+      : "确认操作：删除 Passkey" + named(change.note);
+    const warn = $("confirm-warn");
+    if (change.action === "delete"){
+      warn.textContent = state.passkeys.length === 1
+        ? "这是本账号最后一个 Passkey。删除后，账号将恢复为邮箱验证码登录。"
+        : "删除后，对应的设备将无法再登录本账号。";
+      warn.hidden = false;
+    } else {
+      warn.hidden = true;
+    }
+    resetSend();
+    $("code").value = "";
+    $("confirm-box").hidden = false;
+    render();
+    $("send-code").focus();
+  }
+
+  function close(){
+    pending = null;
+    clearInterval(resendTimer);
+    $("confirm-box").hidden = true;
+    render();
+  }
+
+  function resetSend(){
+    clearInterval(resendTimer);
+    $("send-code").disabled = false;
+    $("send-code").textContent = "发送验证码";
+  }
+
+  $("add").addEventListener("click", () => open({action: "add", note: $("note").value.trim()}));
+  $("cancel").addEventListener("click", close);
+
+  $("send-code").addEventListener("click", async function(){
+    if (!pending) return;
+    const btn = this; btn.disabled = true;
+    say($("confirm-msg"), "正在发送…");
+    const {status, data} = await api("/account/api/code", {action: pending.action, id: pending.id || "", note: pending.note || ""});
+    if (status !== 200 || !data.ok){ btn.disabled = false; say($("confirm-msg"), data.error || "发送失败", "err"); return; }
+    say($("confirm-msg"), "验证码已发送，请查收邮件。", "ok");
+    $("code").focus();
+    let left = data.resend_after || 60;
+    clearInterval(resendTimer);
+    const tick = () => { if (left <= 0){ clearInterval(resendTimer); btn.disabled = false; btn.textContent = "重新发送"; return; }
+      btn.textContent = "重新发送 (" + left + "s)"; left--; };
+    tick(); resendTimer = setInterval(tick, 1000);
+  });
+
+  $("code").addEventListener("input", function(){ this.value = this.value.replace(/\D/g, "").slice(0, 6); });
+  $("code").addEventListener("keydown", e => { if (e.key === "Enter") $("confirm").click(); });
+
+  $("confirm").addEventListener("click", async function(){
+    if (!pending) return;
+    const code = $("code").value.trim();
+    if (code.length !== 6){ say($("confirm-msg"), "请输入邮件中的 6 位验证码", "err"); $("code").focus(); return; }
+    const btn = this; btn.disabled = true;
+    try {
+      if (pending.action === "add") await addPasskey(code); else await deletePasskey(code);
+    } finally { btn.disabled = false; }
+  });
+
+  async function addPasskey(code){
+    say($("confirm-msg"), "正在验证…");
+    const begin = await api("/account/api/passkeys/begin", {code});
+    if (begin.status !== 200 || !begin.data.ok){ say($("confirm-msg"), begin.data.error || "验证失败", "err"); $("code").select(); return; }
+    // The code is spent from here on: a closed prompt means a new code.
+    say($("confirm-msg"), "验证通过，请在弹出的窗口中完成 Passkey 创建…");
+    let cred;
+    try {
+      cred = await navigator.credentials.create({publicKey: creationOptions(begin.data.options.publicKey)});
+    } catch (e) {
+      let text = "已取消，或设备未完成验证。";
+      if (e && e.name === "InvalidStateError") text = "这个设备上已经有本账号的 Passkey 了。";
+      say($("confirm-msg"), text + "本次验证码已作废，如需继续请重新获取。", "err");
+      resetSend(); $("code").value = "";
+      return;
+    }
+    const finish = await api("/account/api/passkeys/finish", {credential: attestationJSON(cred), note: pending.note || ""});
+    if (finish.status !== 200 || !finish.data.ok){
+      say($("confirm-msg"), (finish.data.error || "添加失败") + "，如需继续请重新获取验证码。", "err");
+      resetSend(); $("code").value = "";
+      return;
+    }
+    // This browser now holds a passkey: the sign-in page will offer it first.
+    try { localStorage.setItem("passkey-signin", "1"); } catch (e) {}
+    const what = named(pending.note);
+    $("note").value = "";
+    close();
+    apply(finish.data);
+    say($("result-msg"), "已添加 Passkey" + what + "。", "ok");
+  }
+
+  async function deletePasskey(code){
+    say($("confirm-msg"), "正在验证…");
+    const {status, data} = await api("/account/api/passkeys/delete", {id: pending.id, code});
+    if (status !== 200 || !data.ok){ say($("confirm-msg"), data.error || "删除失败", "err"); $("code").select(); return; }
+    const what = named(pending.note);
+    close();
+    apply(data);
+    say($("result-msg"), "已删除 Passkey" + what + "。", "ok");
+  }
+
+  // ---- rename: a label only, no code ---------------------------------------
+
+  function editNote(cell, p){
+    const input = document.createElement("input");
+    input.type = "text"; input.maxLength = 40; input.value = p.note || "";
+    cell.textContent = ""; cell.className = ""; cell.appendChild(input); input.focus(); input.select();
+    let done = false;
+    const save = async () => {
+      if (done) return; done = true;
+      const {status, data} = await api("/account/api/passkeys/rename", {id: p.id, note: input.value});
+      if (status !== 200 || !data.ok){ alert(data.error || "保存失败"); load(); return; }
+      apply(data);
+    };
+    input.addEventListener("keydown", e => { if (e.key === "Enter") save(); if (e.key === "Escape"){ done = true; render(); } });
+    input.addEventListener("blur", save);
+  }
+
+  load();
+})();
+</script>
+</body>
+</html>

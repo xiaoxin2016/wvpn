@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -59,6 +60,8 @@ type config struct {
 
 	noAuth        bool
 	configPath    string
+	passkeyPath   string
+	magicFile     string
 	defaultDomain string
 	allowUsers    string
 	admins        string
@@ -106,6 +109,10 @@ func main() {
 
 	flag.BoolVar(&c.noAuth, "no-auth", false, "disable sign-in entirely (development only)")
 	flag.StringVar(&c.configPath, "config", "webvpn-config.json", "file holding the admin-editable access policy")
+	flag.StringVar(&c.passkeyPath, "passkeys", "",
+		"file holding users' passkeys (default: webvpn-passkeys.json next to -config)")
+	flag.StringVar(&c.magicFile, "magic-file", "",
+		"file holding the word that reopens e-mail sign-in for an account with a passkey (default: magic.txt next to the executable)")
 	flag.StringVar(&c.defaultDomain, "default-domain", "", "initial default e-mail domain, e.g. test.com")
 	flag.StringVar(&c.allowUsers, "allow-user", "", "initial comma-separated allowlist of accounts, e.g. \"*@test.com\"")
 	flag.StringVar(&c.admins, "admin", "", "initial comma-separated admin accounts")
@@ -426,6 +433,51 @@ func seedGateway(cfg *store.Store, c config, logger *log.Logger) error {
 	return nil
 }
 
+// passkeyPath keeps the passkeys beside the configuration unless told
+// otherwise: the two are backed up together.
+func passkeyPath(c config) string {
+	if c.passkeyPath != "" {
+		return c.passkeyPath
+	}
+	return filepath.Join(filepath.Dir(c.configPath), "webvpn-passkeys.json")
+}
+
+// magicPath finds the magic word: magic.txt beside the executable unless a
+// file is named. It is read on every use, so it is only checked here to say
+// what the operator has set up.
+func magicPath(c config, logger *log.Logger) string {
+	path := c.magicFile
+	if path == "" {
+		exe, err := os.Executable()
+		if err != nil {
+			logger.Printf("warning: cannot locate the executable to find magic.txt: %v", err)
+			return ""
+		}
+		if real, err := filepath.EvalSymlinks(exe); err == nil {
+			exe = real
+		}
+		path = filepath.Join(filepath.Dir(exe), "magic.txt")
+	}
+	info, err := os.Stat(path)
+	switch {
+	case err != nil:
+		logger.Printf("note: %s not found; accounts with a passkey cannot fall back to e-mail sign-in", path)
+	case info.Mode().Perm()&0o077 != 0:
+		logger.Printf("warning: %s is readable by other users (mode %v); chmod 600 it", path, info.Mode().Perm())
+	}
+	// The word is typed on a page with nothing to type into, so no input
+	// method starts: only what the keyboard produces directly can be entered.
+	if data, err := os.ReadFile(path); err == nil {
+		for _, r := range strings.TrimSpace(string(data)) {
+			if r < 0x20 || r > 0x7e {
+				logger.Printf("warning: %s holds characters that cannot be typed without an input method; use plain ASCII", path)
+				break
+			}
+		}
+	}
+	return path
+}
+
 func buildAuth(c config, cfg *store.Store, setupToken string, serveTLS bool, logger *log.Logger) (*auth.Manager, error) {
 	mailer, err := buildMailer(c, cfg, setupToken != "", logger)
 	if err != nil {
@@ -438,6 +490,9 @@ func buildAuth(c config, cfg *store.Store, setupToken string, serveTLS bool, log
 		MailSubject:       c.mailSubject,
 		MailNotice:        mailNotice(c, cfg),
 		SetupToken:        setupToken,
+		PasskeyPath:       passkeyPath(c),
+		MagicFile:         magicPath(c, logger),
+		PublicHTTPS:       cfg.PublicHTTPS,
 		SessionTTL:        c.sessionTTL,
 		CodeTTL:           c.codeTTL,
 		Secure:            serveTLS,
