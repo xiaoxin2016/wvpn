@@ -275,13 +275,23 @@ func (rig *passkeyRig) addPasskey(t *testing.T, c *http.Client, a *softAuthentic
 
 func (rig *passkeyRig) passkeySignIn(t *testing.T, c *http.Client, a *softAuthenticator) (int, map[string]any) {
 	t.Helper()
-	status, opts := rig.call(t, c, "POST", "/auth/passkey/options", map[string]any{})
+	status, out, _ := rig.passkeySignInAs(t, c, a, "")
+	return status, out
+}
+
+// passkeySignInAs signs in with a passkey after entering an address in the
+// form, and returns the ceremony id the failure page goes on to send.
+func (rig *passkeyRig) passkeySignInAs(t *testing.T, c *http.Client, a *softAuthenticator, email string) (int, map[string]any, string) {
+	t.Helper()
+	status, opts := rig.call(t, c, "POST", "/auth/passkey/options", map[string]any{"email": email})
 	if status != http.StatusOK {
 		t.Fatalf("options: %d %v", status, opts)
 	}
-	return rig.call(t, c, "POST", "/auth/passkey/verify", map[string]any{
-		"id": opts["id"], "credential": a.get(t, opts["options"].(map[string]any)),
+	id := opts["id"].(string)
+	status, out := rig.call(t, c, "POST", "/auth/passkey/verify", map[string]any{
+		"id": id, "credential": a.get(t, opts["options"].(map[string]any)),
 	})
+	return status, out, id
 }
 
 // typeOn types on the failure page the way the page sends it: what has been
@@ -289,11 +299,17 @@ func (rig *passkeyRig) passkeySignIn(t *testing.T, c *http.Client, a *softAuthen
 // the last one gets back is returned.
 func (rig *passkeyRig) typeOn(t *testing.T, c *http.Client, text string) map[string]any {
 	t.Helper()
+	return rig.typeOnAs(t, c, text, "")
+}
+
+// typeOnAs is typeOn on the failure page of a given passkey attempt.
+func (rig *passkeyRig) typeOnAs(t *testing.T, c *http.Client, text, attempt string) map[string]any {
+	t.Helper()
 	keys := []rune(text)
 	var out map[string]any
 	for i := range keys {
 		var status int
-		status, out = rig.call(t, c, "POST", "/auth/fallback", map[string]string{"typed": string(keys[:i+1])})
+		status, out = rig.call(t, c, "POST", "/auth/fallback", map[string]string{"typed": string(keys[:i+1]), "attempt": attempt})
 		if status != http.StatusOK {
 			t.Fatalf("typing %q: %d %v", string(keys[:i+1]), status, out)
 		}
@@ -454,23 +470,27 @@ func TestPasskeyAccountsSignInOnlyWithThePasskey(t *testing.T) {
 	rig.call(t, stranger, "POST", "/auth/code", map[string]string{"email": "alice"})
 	rig.noMail(t)
 
-	// The right one, after whatever was typed before it, opens e-mail sign-in
-	// for this browser — but only through the mailbox. This browser has never
-	// signed in to a passkey account, so the gateway cannot tell whose code to
-	// send: the page is to ask for the address.
-	out = rig.typeOn(t, stranger, "xx open sesame 芝麻开门")
-	if out["ok"] != true || out["email"] != nil {
-		t.Fatalf("right word: %v", out)
+	// The right word, with no address entered and no account remembered:
+	// there is nobody to send a code to, and nothing happens.
+	if out := rig.typeOn(t, stranger, "open sesame 芝麻开门"); out["ok"] != false {
+		t.Errorf("the word did something with no address: %v", out)
 	}
 	rig.noMail(t)
-	if status, _ := rig.call(t, newClient(), "POST", "/auth/code", map[string]string{"email": "alice"}); status != http.StatusOK {
-		t.Fatal("unexpected status")
+
+	// A passkey tried for Alice's address fails on this browser; the word,
+	// after whatever was typed before it, sends her the code — the only way
+	// in is still through her mailbox.
+	_, _, id := rig.passkeySignInAs(t, stranger, newSoftAuthenticator(t), "alice")
+	out = rig.typeOnAs(t, stranger, "xx open sesame 芝麻开门", id)
+	if out["ok"] != true || out["sent"] != true {
+		t.Fatalf("right word: %v", out)
 	}
+	code := codeRe.FindStringSubmatch(rig.mail(t)[2])[1]
+	rig.call(t, newClient(), "POST", "/auth/code", map[string]string{"email": "alice"})
 	rig.noMail(t) // another browser is not affected
-	rig.m.mu.Lock()
-	delete(rig.m.codes, "alice@corp.test")
-	rig.m.mu.Unlock()
-	rig.signInByCode(t, stranger, "alice")
+	if status, out := rig.call(t, stranger, "POST", "/auth/verify", map[string]string{"email": "alice", "code": code}); status != http.StatusOK {
+		t.Fatalf("signing in with the code: %d %v", status, out)
+	}
 	if got := whoAmI(t, rig, stranger); got != "hello alice@corp.test" {
 		t.Errorf("signed in as %q", got)
 	}
@@ -704,7 +724,7 @@ func TestMagicWordSendsTheCodeAtOnce(t *testing.T) {
 		t.Fatal("an unknown passkey signed in")
 	}
 	out := rig.typeOn(t, laptop, "open sesame 芝麻开门")
-	if out["ok"] != true || out["email"] != "alice@corp.test" || out["resend_after"] == nil {
+	if out["ok"] != true || out["sent"] != true || out["email"] != "alice@corp.test" || out["resend_after"] == nil {
 		t.Fatalf("the word did not go straight to the code: %v", out)
 	}
 	sent := rig.mail(t)
@@ -759,6 +779,7 @@ func TestMagicWordFollowsTheRefusedPasskey(t *testing.T) {
 func TestTypingOnTheFailurePageIsRateLimited(t *testing.T) {
 	rig := newPasskeyRig(t)
 	c := newClient()
+	_, _, id := rig.passkeySignInAs(t, c, newSoftAuthenticator(t), "alice")
 	for i := 0; i < wordBurst; i++ {
 		rig.call(t, c, "POST", "/auth/fallback", map[string]string{"typed": "guess"})
 	}
@@ -766,7 +787,78 @@ func TestTypingOnTheFailurePageIsRateLimited(t *testing.T) {
 		t.Errorf("typing used up the sign-in budget: %d", status)
 	}
 	rig.mail(t)
-	if _, out := rig.call(t, c, "POST", "/auth/fallback", map[string]string{"typed": "open sesame 芝麻开门"}); out["ok"] != false {
+	if _, out := rig.call(t, c, "POST", "/auth/fallback", map[string]string{"typed": "open sesame 芝麻开门", "attempt": id}); out["ok"] != false {
 		t.Errorf("the word still worked over the limit: %v", out)
 	}
+}
+
+// On a new computer the form asks for the address before the passkey is tried.
+// The gateway keeps it with the attempt: the magic word on the failure page
+// sends that address its code, and the address wins over a browser that
+// remembers someone else.
+func TestMagicWordUsesTheAddressEntered(t *testing.T) {
+	rig := newPasskeyRig(t)
+	keys := map[string]*softAuthenticator{}
+	for _, who := range []string{"alice", "bob"} {
+		c := newClient()
+		rig.signInByCode(t, c, who)
+		keys[who] = newSoftAuthenticator(t)
+		rig.addPasskey(t, c, keys[who], who+"'s")
+	}
+
+	if status, out := rig.call(t, newClient(), "POST", "/auth/passkey/options", map[string]string{"email": "not an address"}); status != http.StatusBadRequest {
+		t.Errorf("a malformed address was accepted: %d %v", status, out)
+	}
+
+	// The address entered is who signs in: Bob's passkey on the same device
+	// does not sign in as Bob when Alice's address was given.
+	shared := newClient()
+	if status, _, _ := rig.passkeySignInAs(t, shared, keys["bob"], "alice"); status != http.StatusUnauthorized {
+		t.Error("another account's passkey signed in for the address entered")
+	}
+	if status, _, _ := rig.passkeySignInAs(t, shared, keys["alice"], "alice@corp.test"); status != http.StatusOK {
+		t.Error("the passkey for the address entered did not sign in")
+	}
+
+	fresh := newClient()
+	_, _, id := rig.passkeySignInAs(t, fresh, newSoftAuthenticator(t), "alice")
+	out := rig.typeOnAs(t, fresh, "open sesame 芝麻开门", id)
+	if out["sent"] != true || out["email"] != nil {
+		// The page shows what was typed, not the domain the gateway adds.
+		t.Fatalf("the word did not go straight to the code: %v", out)
+	}
+	sent := rig.mail(t)
+	if sent[0] != "alice@corp.test" {
+		t.Fatalf("the code went to %s", sent[0])
+	}
+	code := codeRe.FindStringSubmatch(sent[2])[1]
+	// One code per failed attempt.
+	if out := rig.typeOnAs(t, fresh, "open sesame 芝麻开门", id); out["email"] != nil && out["email"] != "alice@corp.test" {
+		t.Errorf("the attempt was used again: %v", out)
+	}
+	// Opened for Alice alone.
+	rig.call(t, fresh, "POST", "/auth/code", map[string]string{"email": "bob"})
+	rig.noMail(t)
+	if status, out := rig.call(t, fresh, "POST", "/auth/verify", map[string]string{"email": "alice", "code": code}); status != http.StatusOK {
+		t.Fatalf("signing in with the code: %d %v", status, out)
+	}
+
+	// The browser that remembers Alice (shared signed in as her) sends Bob
+	// his own code when it was his address that was entered.
+	logout, _ := http.NewRequest("GET", rig.srv.URL+"/logout", nil)
+	logout.Host = testPortal
+	shared.Do(logout)
+	_, _, id = rig.passkeySignInAs(t, shared, newSoftAuthenticator(t), "bob@corp.test")
+	rig.typeOnAs(t, shared, "open sesame 芝麻开门", id)
+	if sent := rig.mail(t); sent[0] != "bob@corp.test" {
+		t.Fatalf("the code went to %s", sent[0])
+	}
+
+	// An address that may not sign in gets the same answer, and no mail.
+	c := newClient()
+	_, _, id = rig.passkeySignInAs(t, c, newSoftAuthenticator(t), "eve@elsewhere.test")
+	if out := rig.typeOnAs(t, c, "open sesame 芝麻开门", id); out["sent"] != true {
+		t.Errorf("an outside address was answered differently: %v", out)
+	}
+	rig.noMail(t)
 }

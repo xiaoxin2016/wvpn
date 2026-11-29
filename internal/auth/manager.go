@@ -215,6 +215,9 @@ type Manager struct {
 	// fallbacks are browsers that reopened e-mail sign-in with the magic
 	// word, by ticket.
 	fallbacks map[string]fallbackTicket
+	// attempts are the addresses passkey sign-ins were started for, by
+	// ceremony id.
+	attempts map[string]attempt
 	// wordHits counts what the failure page sends while someone types on it,
 	// one request per key, by IP.
 	wordHits map[string][]time.Time
@@ -305,6 +308,7 @@ func New(opts Options) (*Manager, error) {
 		registrations: map[string]*ceremony{},
 		fallbacks:     map[string]fallbackTicket{},
 		wordHits:      map[string][]time.Time{},
+		attempts:      map[string]attempt{},
 		tmplAccount:   account,
 		setupOpen:     opts.SetupToken != "" && len(opts.Store.Get().Admins) == 0,
 		stop:          make(chan struct{}),
@@ -375,6 +379,11 @@ func (m *Manager) sweep() {
 	for t, f := range m.fallbacks {
 		if now.After(f.until) {
 			delete(m.fallbacks, t)
+		}
+	}
+	for id, a := range m.attempts {
+		if now.After(a.until) {
+			delete(m.attempts, id)
 		}
 	}
 }

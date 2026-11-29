@@ -262,14 +262,22 @@
     };
   }
 
-  let busy = false;
-  async function passkeyLogin(auto){
+  // triedAs is the address the passkey was tried for, attempt the gateway's
+  // id for the try: the magic word on the failure page sends that address its
+  // code. From the form an address is required; the passkey view of a browser
+  // that has signed in here before needs none.
+  let busy = false, triedAs = "", attempt = "";
+  async function passkeyLogin(auto, fromForm){
     if (busy) return;
-    busy = true; say("");
+    triedAs = fromForm ? $("email").value.trim() : "";
+    if (fromForm && !triedAs){ say("请输入邮箱地址", "err"); $("email").focus(); return; }
+    busy = true; say(""); attempt = "";
     let asked = 0;
     try {
-      const opts = await post("/auth/passkey/options", {});
+      const opts = await post("/auth/passkey/options", {email: triedAs});
+      if (opts.status === 400 && opts.data && opts.data.error){ busy = false; say(opts.data.error, "err"); return; }
       if (opts.status !== 200 || !opts.data.ok) throw new Error("options");
+      attempt = opts.data.id;
       asked = performance.now();
       const cred = await navigator.credentials.get({publicKey: requestOptions(opts.data.options.publicKey)});
       const res = await post("/auth/passkey/verify", {id: opts.data.id, credential: assertionJSON(cred), next: next});
@@ -314,25 +322,22 @@
 
   async function checkWord(sofar){
     let res;
-    try { res = await post("/auth/fallback", {typed: sofar}); } catch (e) { return; }
+    try { res = await post("/auth/fallback", {typed: sofar, attempt: attempt}); } catch (e) { return; }
     const {status, data} = res;
     if (!capturing || status !== 200 || !data || !data.ok) return;
-    if (data.email){
+    if (data.sent){
       // Straight to the code, as if the address had been entered and sent.
-      email = data.email;
-      $("email").value = data.email;
-      $("sent-to").textContent = data.email;
+      const to = data.email || triedAs;
+      email = to;
+      $("email").value = to;
+      // As for a code asked for from the form: echo only what was typed.
+      $("sent-to").textContent = data.email || (to.includes("@") ? to : "你的邮箱");
       $("code").value = "";
       show("step-code");
       $("code").focus();
       say("若该地址已获授权，验证码将在数秒内送达。");
       countdown(data.resend_after || 60);
-      return;
     }
-    // This browser has not signed in to a passkey account before, so the
-    // page cannot know whose code to send: it asks, as for any e-mail sign-in.
-    show("step-email");
-    $("email").focus();
   }
 
   $("denied-back").addEventListener("click", function(){
@@ -340,7 +345,7 @@
   });
   $("other").addEventListener("click", function(){ show("step-email"); $("email").focus(); });
   $("passkey-main").addEventListener("click", () => passkeyLogin(false));
-  $("passkey-btn").addEventListener("click", () => passkeyLogin(false));
+  $("passkey-btn").addEventListener("click", () => passkeyLogin(false, true));
 
   if (passkeyOn){
     $("passkey-alt").classList.remove("hidden");

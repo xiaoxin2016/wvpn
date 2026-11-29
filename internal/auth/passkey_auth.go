@@ -98,10 +98,31 @@ func (m *Manager) relyingParty(r *http.Request) (*webauthn.WebAuthn, error) {
 
 // ---------------------------------------------------------------- sign-in ---
 
+type passkeyOptionsRequest struct {
+	// Email is the address entered on the sign-in form, which a browser that
+	// has not signed in here before must give. A browser that has may leave
+	// it out.
+	Email string `json:"email"`
+}
+
 func (m *Manager) handlePasskeyOptions(w http.ResponseWriter, r *http.Request) {
 	if !sameOrigin(r) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "bad origin"})
 		return
+	}
+	var req passkeyOptionsRequest
+	if err := decodeBody(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求格式不正确"})
+		return
+	}
+	email := ""
+	if strings.TrimSpace(req.Email) != "" {
+		e, err := m.store.NormalizeEmail(req.Email)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		email = e
 	}
 	if m.rateLimited(m.clientIP(r)) {
 		writeJSON(w, http.StatusTooManyRequests, map[string]any{"ok": false, "error": "请求过于频繁，请稍后再试"})
@@ -112,9 +133,10 @@ func (m *Manager) handlePasskeyOptions(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	// No account is named: the authenticator offers the passkeys it holds for
-	// this site, so the page never has to ask who someone is — and the gateway
-	// never answers whether an address has a passkey.
+	// The prompt names no account even when an address was entered: the
+	// authenticator offers the passkeys it holds for this site, and the gateway
+	// never answers whether an address has one. The address is kept with the
+	// ceremony, for the passkey to match and for the magic word.
 	assertion, session, err := rp.BeginDiscoverableLogin(webauthn.WithUserVerification(protocol.VerificationRequired))
 	if err != nil {
 		m.log.Printf("auth: starting a passkey sign-in: %v", err)
@@ -126,13 +148,20 @@ func (m *Manager) handlePasskeyOptions(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "服务暂时不可用"})
 		return
 	}
+	now := m.now()
 	m.mu.Lock()
-	if len(m.logins) >= maxPending {
+	if len(m.logins) >= maxPending || len(m.attempts) >= maxPending {
 		m.mu.Unlock()
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "服务繁忙，请稍后再试"})
 		return
 	}
-	m.logins[id] = &ceremony{session: *session, expires: m.now().Add(ceremonyTTL)}
+	m.logins[id] = &ceremony{session: *session, expires: now.Add(ceremonyTTL), email: email}
+	if email != "" {
+		// Should the passkey fail, the magic word typed on the failure page
+		// sends this address its code. The prompt may fail in the browser
+		// without the gateway ever hearing of it, so this is kept from now.
+		m.attempts[id] = attempt{email: email, until: now.Add(ceremonyTTL + fallbackTTL)}
+	}
 	m.mu.Unlock()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": id, "options": assertion})
 }
@@ -204,6 +233,12 @@ func (m *Manager) handlePasskeyVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	email := user.(*passkeyUser).email
+	if c.email != "" && c.email != email {
+		// The address entered is who is signing in; another account's passkey
+		// on the same device is not.
+		deny(email + ": passkey offered for the address " + c.email)
+		return
+	}
 	if cred.Authenticator.CloneWarning {
 		// The authenticator's signature counter went backwards: two copies of
 		// one key may exist. The spec leaves the response to the relying party;
@@ -228,6 +263,9 @@ func (m *Manager) handlePasskeyVerify(w http.ResponseWriter, r *http.Request) {
 	}
 	http.SetCookie(w, m.cookie(s.token, m.sessionTTL()))
 	m.rememberAccount(w, r, email)
+	m.mu.Lock()
+	delete(m.attempts, req.ID)
+	m.mu.Unlock()
 	if s.Admin {
 		m.closeSetup()
 	}
@@ -262,6 +300,13 @@ func (m *Manager) magicWord() (string, bool) {
 	}
 	word := strings.TrimSpace(string(data))
 	return word, word != ""
+}
+
+// attempt is the address a passkey sign-in was started for, kept so that the
+// magic word on its failure page knows where to send the code.
+type attempt struct {
+	email string
+	until time.Time
 }
 
 // fallbackTicket is a browser that typed the magic word. When the browser was
@@ -312,6 +357,8 @@ type fallbackRequest struct {
 	// Typed is what has been typed on the failure page so far. The page sends
 	// it after every key, so the word takes effect the moment it is complete.
 	Typed string `json:"typed"`
+	// Attempt is the passkey sign-in that failed, by ceremony id.
+	Attempt string `json:"attempt"`
 }
 
 // endsWith reports, in time that depends only on the lengths, whether typed
@@ -326,9 +373,10 @@ func endsWith(typed, word string) bool {
 
 // handleFallback watches for the magic word. The failure page sends what has
 // been typed after every key and shows nothing either way. Once it ends with
-// the word, e-mail sign-in opens for this browser, and if the browser is known
-// to sign in to an account, a code goes to that account at once and the page
-// moves straight to asking for it.
+// the word, a code goes at once to the address the failed passkey sign-in was
+// started for, or, when none was entered, to the account this browser is known
+// to sign in to; e-mail sign-in opens for that account alone, and the page
+// moves straight to asking for the code. With neither, the word does nothing.
 func (m *Manager) handleFallback(w http.ResponseWriter, r *http.Request) {
 	if !sameOrigin(r) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"ok": false})
@@ -355,17 +403,37 @@ func (m *Manager) handleFallback(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false})
 		return
 	}
+	// Whose code: the address the passkey was tried for, which says who this
+	// is more plainly than a browser someone else may have signed in on; else
+	// the account this browser signs in to.
+	now := m.now()
+	email, entered := "", false
+	m.mu.Lock()
+	if a, ok := m.attempts[req.Attempt]; ok && req.Attempt != "" && now.Before(a.until) {
+		email, entered = a.email, true
+	}
+	m.mu.Unlock()
+	if !entered {
+		var known bool
+		if email, known = m.rememberedAccount(r); !known {
+			// No address, on a browser that has not signed in with a passkey:
+			// nobody to send a code to. The page stays as it is.
+			m.log.Printf("auth: magic word typed from %s, but with no address to send a code to", ip)
+			writeJSON(w, http.StatusOK, map[string]any{"ok": false})
+			return
+		}
+	}
 	ticket, err := randomToken(32)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false})
 		return
 	}
-	email, known := m.rememberedAccount(r)
 	m.mu.Lock()
+	delete(m.attempts, req.Attempt) // one code per failed attempt
 	if prev, err := r.Cookie(fallbackCookie); err == nil {
 		delete(m.fallbacks, prev.Value) // the new ticket replaces it
 	}
-	m.fallbacks[ticket] = fallbackTicket{until: m.now().Add(fallbackTTL), email: email}
+	m.fallbacks[ticket] = fallbackTicket{until: now.Add(fallbackTTL), email: email}
 	m.mu.Unlock()
 	http.SetCookie(w, &http.Cookie{
 		Name:     fallbackCookie,
@@ -376,16 +444,16 @@ func (m *Manager) handleFallback(w http.ResponseWriter, r *http.Request) {
 		SameSite: http.SameSiteStrictMode,
 		MaxAge:   int(fallbackTTL.Seconds()),
 	})
-	if !known {
-		// A browser that never signed in with a passkey: the page asks for
-		// the address, as for any e-mail sign-in.
-		m.log.Printf("auth: e-mail sign-in opened with the magic word from %s", ip)
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-		return
-	}
 	m.log.Printf("auth: e-mail sign-in opened with the magic word for %s from %s", email, ip)
+	// Whether a code actually went out is no more observable here than from
+	// /auth/code: an address that may not sign in gets the same answer.
 	out := m.codeAnswer(m.offerCode(email, ip))
-	out["email"] = email
+	out["sent"] = true
+	if !entered {
+		// The page knows the address it was given; the remembered one it is
+		// told, so that it can show where the code went.
+		out["email"] = email
+	}
 	writeJSON(w, http.StatusOK, out)
 }
 
