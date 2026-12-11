@@ -68,8 +68,17 @@ func newReader(r io.Reader) *reader {
 	return &reader{r: bufio.NewReaderSize(r, 64<<10)}
 }
 
-// read returns the next instruction.
+// read returns the next instruction. The stream may end between
+// instructions, not within one.
 func (p *reader) read() (*instruction, error) {
+	in, err := p.readOne()
+	if errors.Is(err, io.EOF) && len(p.buf) > 0 {
+		err = io.ErrUnexpectedEOF
+	}
+	return in, err
+}
+
+func (p *reader) readOne() (*instruction, error) {
 	p.buf = p.buf[:0]
 	var elems []string
 	for {

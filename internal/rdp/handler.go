@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -81,8 +82,13 @@ const (
 	// liveCheck is how often a running session checks its sign-in is still
 	// valid: signing out, or an administrator revoking the session, ends the
 	// desktop with it.
-	liveCheck = 10 * time.Second
+	liveCheckDefault = 10 * time.Second
 )
+
+// liveCheck is liveCheckDefault in nanoseconds, shortened by tests.
+var liveCheck atomic.Int64
+
+func init() { liveCheck.Store(int64(liveCheckDefault)) }
 
 // New builds a Handler.
 func New(o Options) *Handler {
@@ -521,7 +527,7 @@ func (h *Handler) run(ws *websocket.Conn, r *http.Request, email string, tk *tic
 		}
 	}()
 	go func() {
-		tick := time.NewTicker(liveCheck)
+		tick := time.NewTicker(time.Duration(liveCheck.Load()))
 		defer tick.Stop()
 		for {
 			select {
