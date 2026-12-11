@@ -2,8 +2,6 @@ package auth
 
 import (
 	"bytes"
-	"crypto/aes"
-	"crypto/cipher"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
@@ -19,6 +17,7 @@ import (
 
 	"github.com/go-webauthn/webauthn/protocol"
 	"github.com/go-webauthn/webauthn/webauthn"
+	"github.com/xiaoxin2016/wvpn/internal/secret"
 )
 
 // Passkeys live in a file of their own rather than in the configuration.
@@ -82,7 +81,7 @@ const (
 	// something else does not open as the passkey file.
 	passkeyAAD = "webvpn-passkeys"
 	// DataKeySize is the size of the key that seals the passkey file.
-	DataKeySize = 32
+	DataKeySize = secret.KeySize
 )
 
 // PasskeyFileSealed reports whether the passkey file exists and is sealed, so
@@ -144,42 +143,18 @@ func loadPasskeys(path string, key []byte) (*passkeyStore, error) {
 }
 
 func seal(key, plain []byte) (sealedFile, error) {
-	block, err := aes.NewCipher(key)
+	nonce, ct, err := secret.Seal(key, plain, []byte(passkeyAAD))
 	if err != nil {
 		return sealedFile{}, err
 	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return sealedFile{}, err
-	}
-	nonce := make([]byte, gcm.NonceSize())
-	if _, err := rand.Read(nonce); err != nil {
-		return sealedFile{}, err
-	}
-	return sealedFile{
-		Format:     sealedFormat,
-		Alg:        sealedAlg,
-		Nonce:      nonce,
-		Ciphertext: gcm.Seal(nil, nonce, plain, []byte(passkeyAAD)),
-	}, nil
+	return sealedFile{Format: sealedFormat, Alg: sealedAlg, Nonce: nonce, Ciphertext: ct}, nil
 }
 
 func openSealed(key []byte, f sealedFile) ([]byte, error) {
 	if f.Alg != sealedAlg {
 		return nil, fmt.Errorf("unknown algorithm %q", f.Alg)
 	}
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return nil, err
-	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, err
-	}
-	if len(f.Nonce) != gcm.NonceSize() {
-		return nil, errors.New("bad nonce")
-	}
-	return gcm.Open(nil, f.Nonce, f.Ciphertext, []byte(passkeyAAD))
+	return secret.Open(key, f.Nonce, f.Ciphertext, []byte(passkeyAAD))
 }
 
 // save writes the file atomically. The caller holds the lock.
