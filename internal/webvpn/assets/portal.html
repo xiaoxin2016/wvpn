@@ -87,6 +87,8 @@
   }
   .item:hover{border-color:var(--accent); transform:translateY(-1px);
               box-shadow:0 6px 18px -10px rgba(16,24,40,.35)}
+  .avatar.rdp{background:var(--accent-soft, #eef1fd); color:var(--accent, #3b5bdb)}
+  .avatar.rdp svg{width:18px; height:18px; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round}
   .avatar{
     flex:none; width:32px; height:32px; border-radius:9px; display:grid; place-items:center;
     font-size:14px; font-weight:600; color:#fff; background:var(--accent);
@@ -145,6 +147,23 @@
     </div>
     <div class="grid" id="recent"></div>
   </section>
+
+  {{if .Desktops}}
+  <section>
+    <div class="head"><h2>远程桌面</h2></div>
+    <div class="grid">
+      {{range .Desktops}}
+      <a class="item desktop" href="{{.Href}}" target="_blank" rel="noopener">
+        <span class="avatar rdp" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg></span>
+        <span class="meta">
+          <span class="t">{{.Name}}</span>
+          <span class="u">{{if .Note}}{{.Note}}{{else}}远程桌面 (RDP){{end}}</span>
+        </span>
+      </a>
+      {{end}}
+    </div>
+  </section>
+  {{end}}
 
   {{range .Categories}}
   <section>

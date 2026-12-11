@@ -1,0 +1,252 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>{{.Desktop.Name}} · 远程桌面</title>
+<style>
+  :root{
+    color-scheme: light dark;
+    --bg:#f4f5f7; --card:#ffffff; --border:#e3e6ec; --line:#eef0f4;
+    --fg:#151a23; --muted:#6b7280; --faint:#9aa1ad;
+    --accent:#3b5bdb; --accent-fg:#ffffff; --accent-soft:#eef1fd;
+    --danger:#c0392f; --ok:#1d7a4c; --radius:14px;
+    --bar:rgba(20,24,33,.92); --bar-fg:#e8eaf0; --bar-line:rgba(255,255,255,.12);
+    --shadow:0 1px 2px rgba(16,24,40,.04), 0 12px 32px -12px rgba(16,24,40,.18);
+  }
+  @media (prefers-color-scheme: dark){
+    :root{
+      --bg:#0b0d12; --card:#141821; --border:#232a37; --line:#1c2230;
+      --fg:#e8eaf0; --muted:#9aa3b2; --faint:#6b7484;
+      --accent:#6b87f0; --accent-fg:#0b0d12; --accent-soft:#1a2133;
+      --danger:#ef7a70; --ok:#5ac08a;
+      --shadow:0 1px 2px rgba(0,0,0,.4), 0 20px 40px -20px rgba(0,0,0,.7);
+    }
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%; margin:0}
+  body{
+    background:var(--bg); color:var(--fg);
+    font:14px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+         "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", Roboto, sans-serif;
+    -webkit-font-smoothing:antialiased;
+  }
+  .hidden{display:none !important}
+
+  /* ---- connect form ---- */
+  #setup{min-height:100%; display:grid; place-items:center; padding:24px 16px}
+  .card{width:100%; max-width:520px; background:var(--card); border:1px solid var(--border);
+        border-radius:var(--radius); box-shadow:var(--shadow); padding:26px 26px 22px}
+  h1{margin:0 0 4px; font-size:19px; font-weight:650}
+  .sub{margin:0 0 18px; color:var(--muted); font-size:13px}
+  .grid{display:grid; grid-template-columns:1fr 1fr; gap:12px 14px}
+  .grid .wide{grid-column:1 / -1}
+  label.f{display:block; font-size:12.5px; font-weight:560; color:var(--muted); margin:0 0 5px}
+  input[type=text], input[type=password], select{
+    width:100%; border:1px solid var(--border); border-radius:9px; background:var(--card); color:var(--fg);
+    font:inherit; padding:8px 10px; outline:0;
+  }
+  input:focus, select:focus{border-color:var(--accent); box-shadow:0 0 0 3px var(--accent-soft)}
+  fieldset{border:1px solid var(--line); border-radius:10px; margin:16px 0 0; padding:12px 14px 14px}
+  legend{font-size:12.5px; font-weight:600; color:var(--muted); padding:0 6px}
+  .checks{display:grid; grid-template-columns:1fr 1fr; gap:6px 14px; margin-top:4px}
+  .checks label{display:flex; align-items:center; gap:7px; font-size:13px; cursor:pointer}
+  details{margin-top:10px}
+  summary{cursor:pointer; color:var(--accent); font-size:13px}
+  .policy{margin:14px 0 0; padding:9px 12px; border-radius:9px; background:var(--accent-soft); font-size:12.5px; color:var(--muted)}
+  .policy b{color:var(--fg); font-weight:560}
+  button.primary{width:100%; margin-top:18px; padding:10px 14px; border:0; border-radius:10px;
+    background:var(--accent); color:var(--accent-fg); font:inherit; font-weight:600; cursor:pointer}
+  button.primary[disabled]{opacity:.55; cursor:not-allowed}
+  .msg{margin:10px 0 0; min-height:19px; font-size:13px; color:var(--muted)}
+  .msg.err{color:var(--danger)}
+  .back{display:inline-block; margin-top:4px; color:var(--muted); font-size:12.5px; text-decoration:none}
+  @media (max-width:520px){ .grid, .checks{grid-template-columns:1fr} }
+
+  /* ---- session ---- */
+  #session{position:fixed; inset:0; background:#000; overflow:hidden}
+  #session.scroll{overflow:auto}
+  #display{position:absolute; left:0; top:0; outline:0}
+  #display.center{left:50%; top:50%; transform:translate(-50%,-50%)}
+  #bar{position:fixed; top:0; left:50%; transform:translateX(-50%); z-index:10;
+       display:flex; align-items:center; gap:2px; padding:4px; border-radius:0 0 10px 10px;
+       background:var(--bar); color:var(--bar-fg); font-size:13px; box-shadow:0 6px 18px rgba(0,0,0,.35);
+       transition:transform .18s ease}
+  #bar.tucked{transform:translate(-50%, calc(-100% + 6px))}
+  #bar button{background:none; border:0; color:inherit; font:inherit; padding:6px 10px; border-radius:7px; cursor:pointer; white-space:nowrap}
+  #bar button:hover, #bar button.on{background:rgba(255,255,255,.12)}
+  #bar .sep{width:1px; height:18px; background:var(--bar-line); margin:0 4px}
+  #bar .title{padding:0 10px; color:#aab2c0; max-width:220px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+  .menu{position:fixed; z-index:11; min-width:200px; background:var(--bar); color:var(--bar-fg); border-radius:10px;
+        padding:6px; box-shadow:0 10px 26px rgba(0,0,0,.45); font-size:13px}
+  .menu button{display:flex; justify-content:space-between; gap:18px; width:100%; background:none; border:0; color:inherit;
+        font:inherit; text-align:left; padding:7px 10px; border-radius:7px; cursor:pointer}
+  .menu button:hover{background:rgba(255,255,255,.12)}
+  .menu kbd{color:#97a0af; font:12px ui-monospace, SFMono-Regular, Menlo, monospace}
+  .menu .note{padding:6px 10px 4px; color:#97a0af; font-size:12px; line-height:1.5}
+  #keys-menu{width:290px}
+  #clip-panel{width:340px}
+  #clip-panel textarea{width:100%; height:120px; resize:vertical; margin:4px 0 6px; border-radius:7px; border:1px solid var(--bar-line);
+        background:rgba(0,0,0,.35); color:var(--bar-fg); font:12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; padding:7px}
+  #clip-panel .row{display:flex; gap:6px}
+  #clip-panel .row button{justify-content:center; background:rgba(255,255,255,.1)}
+  #overlay{position:fixed; inset:0; z-index:20; display:grid; place-items:center; background:rgba(0,0,0,.55); color:#e8eaf0}
+  #overlay .box{max-width:420px; text-align:center; padding:22px 26px; border-radius:12px; background:rgba(20,24,33,.95)}
+  #overlay .box p{margin:6px 0 0; color:#aab2c0; font-size:13px}
+  #overlay .box .acts{margin-top:16px; display:flex; gap:8px; justify-content:center}
+  #overlay .box button{border:0; border-radius:8px; padding:8px 14px; font:inherit; cursor:pointer; background:#3b5bdb; color:#fff}
+  #overlay .box button.ghost{background:rgba(255,255,255,.12)}
+  #toast{position:fixed; left:50%; bottom:22px; transform:translateX(-50%); z-index:30; background:var(--bar); color:var(--bar-fg);
+         padding:8px 14px; border-radius:9px; font-size:13px; box-shadow:0 6px 18px rgba(0,0,0,.35)}
+</style>
+</head>
+<body data-config="{{.Config}}">
+
+<section id="setup">
+  <main class="card">
+    <h1>{{.Desktop.Name}}</h1>
+    <p class="sub">{{if .Desktop.Note}}{{.Desktop.Note}} · {{end}}以 {{.Email}} 的身份连接远程桌面</p>
+
+    <div class="grid">
+      <div>
+        <label class="f" for="username">用户名</label>
+        <input type="text" id="username" autocomplete="username" autocapitalize="off" spellcheck="false">
+      </div>
+      <div>
+        <label class="f" for="password">密码</label>
+        <input type="password" id="password" autocomplete="current-password">
+      </div>
+      <div class="wide">
+        <label class="f" for="domain">域（可选）</label>
+        <input type="text" id="domain" autocapitalize="off" spellcheck="false" placeholder="例如 CORP">
+      </div>
+    </div>
+
+    <fieldset>
+      <legend>显示</legend>
+      <div class="grid">
+        <div>
+          <label class="f" for="resolution">分辨率</label>
+          <select id="resolution">
+            <option value="auto">自适应窗口</option>
+            <option value="1280x720">1280 × 720</option>
+            <option value="1366x768">1366 × 768</option>
+            <option value="1600x900">1600 × 900</option>
+            <option value="1920x1080">1920 × 1080</option>
+            <option value="2560x1440">2560 × 1440</option>
+          </select>
+        </div>
+        <div>
+          <label class="f" for="preset">画质</label>
+          <select id="preset">
+            <option value="fast">流畅（低带宽）</option>
+            <option value="balanced">均衡</option>
+            <option value="quality">高质量</option>
+            <option value="custom">自定义</option>
+          </select>
+        </div>
+        <div>
+          <label class="f" for="depth">颜色</label>
+          <select id="depth">
+            <option value="16">16 位（省带宽）</option>
+            <option value="24">24 位</option>
+            <option value="32">32 位（真彩色）</option>
+          </select>
+        </div>
+        <div>
+          <label class="f" for="scale">远端缩放</label>
+          <select id="scale">
+            <option value="100">100%</option>
+            <option value="125">125%</option>
+            <option value="150">150%</option>
+            <option value="200">200%</option>
+          </select>
+        </div>
+      </div>
+      <details id="advanced">
+        <summary>更多显示选项</summary>
+        <div class="checks">
+          <label><input type="checkbox" id="hidpi"> 按屏幕像素密度（更清晰）</label>
+          <label><input type="checkbox" id="font_smoothing"> 字体平滑 (ClearType)</label>
+          <label><input type="checkbox" id="wallpaper"> 显示桌面壁纸</label>
+          <label><input type="checkbox" id="theming"> 窗口主题</label>
+          <label><input type="checkbox" id="desktop_composition"> 桌面合成（透明效果）</label>
+          <label><input type="checkbox" id="full_window_drag"> 拖动时显示窗口内容</label>
+          <label><input type="checkbox" id="menu_animations"> 菜单动画</label>
+          <label><input type="checkbox" id="lossless"> 无损画质（更耗带宽）</label>
+          <label><input type="checkbox" id="audio"> 播放远端声音</label>
+        </div>
+      </details>
+    </fieldset>
+
+    <fieldset>
+      <legend>键盘</legend>
+      <label class="f" for="layout">远端键盘布局</label>
+      <select id="layout">
+        {{range .Layouts}}<option value="{{.ID}}">{{.Name}}</option>{{end}}
+      </select>
+    </fieldset>
+
+    <p class="policy" id="policy"></p>
+
+    <button class="primary" id="connect">连接</button>
+    <p class="msg" id="msg" role="status" aria-live="polite"></p>
+    <a class="back" href="/">← 返回门户</a>
+  </main>
+</section>
+
+<section id="session" class="hidden">
+  <div id="display" tabindex="0"></div>
+  <div id="bar">
+    <span class="title" id="bar-title">{{.Desktop.Name}}</span>
+    <span class="sep"></span>
+    <button id="btn-keys" type="button">组合键 ▾</button>
+    <button id="btn-clip" type="button">剪贴板</button>
+    <button id="btn-fit" type="button">适应窗口</button>
+    <button id="btn-full" type="button">全屏</button>
+    <span class="sep"></span>
+    <button id="btn-close" type="button">断开</button>
+  </div>
+</section>
+
+<div class="menu hidden" id="keys-menu">
+  <button data-keys="ctrl,alt,del">Ctrl+Alt+Del <kbd>安全选项 / 解锁</kbd></button>
+  <button data-keys="super">Win <kbd>开始菜单</kbd></button>
+  <button data-keys="super,r">Win+R <kbd>运行</kbd></button>
+  <button data-keys="super,e">Win+E <kbd>资源管理器</kbd></button>
+  <button data-keys="super,d">Win+D <kbd>显示桌面</kbd></button>
+  <button data-keys="alt,tab">Alt+Tab <kbd>切换窗口</kbd></button>
+  <button data-keys="alt,f4">Alt+F4 <kbd>关闭窗口</kbd></button>
+  <button data-keys="ctrl,esc">Ctrl+Esc <kbd>开始菜单</kbd></button>
+  <button data-keys="ctrl,shift,esc">Ctrl+Shift+Esc <kbd>任务管理器</kbd></button>
+  <button data-keys="print">PrintScreen <kbd>截屏</kbd></button>
+  <p class="note" id="keys-note">全屏后，Win、Alt+Tab、Esc 等按键会直接发送到远程桌面（Chrome / Edge）；长按 Esc 退出全屏。</p>
+</div>
+
+<div class="menu hidden" id="clip-panel">
+  <p class="note" id="clip-note"></p>
+  <textarea id="clip-text" spellcheck="false" placeholder="纯文本"></textarea>
+  <div class="row">
+    <button id="clip-send" type="button">发送到远程桌面</button>
+    <button id="clip-copy" type="button">复制到本机</button>
+  </div>
+</div>
+
+<div id="overlay" class="hidden">
+  <div class="box">
+    <strong id="ov-title"></strong>
+    <p id="ov-text"></p>
+    <div class="acts" id="ov-acts">
+      <button id="ov-retry" type="button">重新连接</button>
+      <button id="ov-back" type="button" class="ghost">返回设置</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="hidden"></div>
+
+<script src="/rdp/assets/guacamole-common.js"></script>
+<script src="/rdp/assets/rdp.js"></script>
+</body>
+</html>

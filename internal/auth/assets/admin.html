@@ -109,6 +109,23 @@
   .row input{padding:8px 11px; font-size:13.5px}
   @media(min-width:760px){ .row.hdr{grid-template-columns:1.2fr 1fr 1.6fr auto} }
   #hdr-xff{margin:10px 0 0}
+  /* remote desktop editor */
+  .rdp{border:1px solid var(--border); border-radius:12px; padding:14px; margin-bottom:12px; display:grid; gap:10px}
+  .rdp .line{display:grid; gap:8px; grid-template-columns:1fr; align-items:end}
+  @media(min-width:760px){
+    .rdp .l1{grid-template-columns:1.2fr 1.4fr 90px 30px}
+    .rdp .l2{grid-template-columns:1.6fr 1fr}
+    .rdp .l3{grid-template-columns:1fr 1fr 1fr}
+  }
+  .rdp label.k{display:block; font-size:12px; color:var(--faint); margin:0 0 4px; font-weight:500}
+  .rdp input[type=text], .rdp select{width:100%; padding:8px 11px; font-size:13.5px}
+  .rdp .chk{display:flex; align-items:center; gap:7px; font-size:13px; color:var(--muted)}
+  .rdp .chk input{width:auto}
+  .rdp .foot{display:flex; flex-wrap:wrap; gap:14px; align-items:center; justify-content:space-between}
+  .rdp .open{font-size:12.5px; color:var(--accent); text-decoration:none}
+  .guacd{display:flex; align-items:center; gap:8px; margin:0 0 14px; font-size:13px; color:var(--muted)}
+  .guacd .dot{width:8px; height:8px; border-radius:50%; background:var(--faint)}
+  .guacd.ok .dot{background:#1d7a4c} .guacd.bad .dot{background:#c0392f}
   .row-head{display:none; gap:8px; font-size:12px; color:var(--faint); padding:0 2px 6px}
   @media(min-width:760px){ .row-head{display:grid; grid-template-columns:1.2fr 1fr 1.6fr 30px} }
   .icon{
@@ -430,6 +447,24 @@
   </section>
 
   <section>
+    <h2>远程桌面</h2>
+    <p class="hint">在浏览器里打开 Windows 远程桌面（RDP）。用户在门户的「远程桌面」区块里看到自己可用的桌面，连接时自己输入
+      Windows 账号和密码——网关不保存密码，只在这一次连接里转交。显示效果和键盘布局由用户在连接时选择；这里决定谁能用、
+      连接是否安全、剪贴板能往哪个方向走。保存即时生效，正在进行的会话若失去权限会在 10 秒内断开。</p>
+    <p class="guacd" id="guacd"><span class="dot"></span><span id="guacd-text">正在检查 guacd…</span></p>
+    <div id="rdp-rows"></div>
+    <p class="empty" id="no-rdp" hidden>还没有配置远程桌面。</p>
+    <button class="add" id="add-rdp" type="button">+ 添加远程桌面</button>
+    <p class="sub">「允许使用的账号」与登录策略的写法一致，可用 <code>*</code> 通配，多个用逗号或空格分隔；
+      <code>*</code> 表示所有可以登录网关的账号。剪贴板只传纯文本，网关在转发时也会按这里的设置拦截，不依赖浏览器或 guacd。
+      不提供文件传输、磁盘映射和打印。</p>
+    <div class="actions">
+      <button class="primary" id="save-rdp">保存</button>
+      <span class="msg" id="rdp-msg" role="status" aria-live="polite"></span>
+    </div>
+  </section>
+
+  <section>
     <h2>门户书签</h2>
     <p class="hint">门户首页展示的分组与链接。地址可省略协议，默认按 https 处理。</p>
     <div id="groups"></div>
@@ -468,7 +503,7 @@
                  tls:{cert:"", key:"", clear:false, key_set:false},
                  access:{mode:"off", sites:[]},
                  sso:{mode:"all", hosts:[]},
-                 headers:[],
+                 headers:[], rdp:[],
                  policy:{session_minutes:0, forward_for:false},
                  bookmarks:[], smtp:{addr:"", from:"", username:"", tls_mode:"auto",
                                      allow_plaintext_auth:false, helo:"",
@@ -476,6 +511,8 @@
                                      password_set:false}};
   let cfg = JSON.parse(JSON.stringify(EMPTY));
   let hdrDraft = [];
+  let rdpDraft = [];
+  let rdpLayouts = [{id:"en-us-qwerty", name:"美式英语 (US)"}];
 
   const lines = (v) => v.split("\n").map(s => s.trim()).filter(Boolean);
   const fmt = (iso) => { const d = new Date(iso);
@@ -541,10 +578,14 @@
     // last saved, not rows still being typed.
     hdrDraft = cfg.headers.map(r => Object.assign({}, r));
     renderHeaders();
+    cfg.rdp = cfg.rdp || [];
+    rdpDraft = cfg.rdp.map(t => Object.assign({}, t, {users: (t.users || []).slice()}));
+    renderRDP();
   }
 
   async function loadConfig(){
     const {data} = await api("/admin/api/config");
+    if (data.rdp_layouts) rdpLayouts = data.rdp_layouts;
     if (data.ok) apply(data.config);
   }
 
@@ -845,6 +886,105 @@
     save($("save-hdr"), $("hdr-msg"), {headers: rules});
   });
 
+  // ---- remote desktops -----------------------------------------------------
+
+  const RDP_SECURITY = [["any","自动协商"],["nla","NLA（推荐）"],["tls","TLS"],["rdp","RDP 标准安全"]];
+  const RDP_CLIPBOARD = [["both","双向"],["in","只能粘贴进远程桌面"],["out","只能从远程桌面复制出来"],["none","禁用"]];
+
+  function labeled(text, el){
+    const d = document.createElement("div");
+    const l = document.createElement("label");
+    l.className = "k"; l.textContent = text;
+    d.appendChild(l); d.appendChild(el);
+    return d;
+  }
+  function choice(options, value, onChange){
+    const el = document.createElement("select");
+    options.forEach(([v, t]) => { const o = document.createElement("option"); o.value = v; o.textContent = t; el.appendChild(o); });
+    el.value = value;
+    el.addEventListener("change", () => onChange(el.value));
+    return el;
+  }
+
+  function renderRDP(){
+    const box = $("rdp-rows");
+    box.innerHTML = "";
+    $("no-rdp").hidden = rdpDraft.length > 0;
+    rdpDraft.forEach(function(t, i){
+      const card = document.createElement("div");
+      card.className = "rdp";
+
+      const l1 = document.createElement("div"); l1.className = "line l1";
+      l1.appendChild(labeled("名称", field(t.name, "财务部跳板机", v => t.name = v)));
+      l1.appendChild(labeled("主机名或 IP", field(t.host, "10.1.2.3 或 jump01.corp.local", v => t.host = v)));
+      l1.appendChild(labeled("端口", field(t.port ? String(t.port) : "", "3389", v => t.port = parseInt(v, 10) || 0)));
+      l1.appendChild(iconButton("删除远程桌面", () => { rdpDraft.splice(i, 1); renderRDP(); }));
+      card.appendChild(l1);
+
+      const l2 = document.createElement("div"); l2.className = "line l2";
+      l2.appendChild(labeled("允许使用的账号", field((t.users || []).join(", "), "*@corp.com 或 alice@corp.com, bob@corp.com",
+        v => t.users = v.split(/[\s,]+/).map(s => s.trim()).filter(Boolean))));
+      l2.appendChild(labeled("默认 Windows 域（可选）", field(t.domain, "CORP", v => t.domain = v)));
+      card.appendChild(l2);
+
+      const l3 = document.createElement("div"); l3.className = "line l3";
+      l3.appendChild(labeled("安全模式", choice(RDP_SECURITY, t.security || "any", v => t.security = v)));
+      l3.appendChild(labeled("剪贴板（纯文本）", choice(RDP_CLIPBOARD, t.clipboard || "none", v => t.clipboard = v)));
+      l3.appendChild(labeled("默认键盘布局", choice(rdpLayouts.map(l => [l.id, l.name]), t.layout || "en-us-qwerty", v => t.layout = v)));
+      card.appendChild(l3);
+
+      const foot = document.createElement("div"); foot.className = "foot";
+      const note = field(t.note, "备注，显示在门户上（可选）", v => t.note = v);
+      note.style.flex = "1 1 260px";
+      foot.appendChild(note);
+      const ign = document.createElement("label"); ign.className = "chk";
+      const cb = document.createElement("input"); cb.type = "checkbox"; cb.checked = !!t.ignore_cert;
+      cb.addEventListener("change", () => t.ignore_cert = cb.checked);
+      ign.appendChild(cb); ign.appendChild(document.createTextNode("忽略服务器证书（自签证书时需要）"));
+      foot.appendChild(ign);
+      if (t.id) {
+        const a = document.createElement("a");
+        a.className = "open"; a.href = "/rdp/?t=" + encodeURIComponent(t.id); a.target = "_blank"; a.rel = "noopener";
+        a.textContent = "打开 ↗";
+        foot.appendChild(a);
+      }
+      card.appendChild(foot);
+      box.appendChild(card);
+    });
+  }
+
+  $("add-rdp").addEventListener("click", function(){
+    rdpDraft.push({id:"", name:"", host:"", port:0, users:[], domain:"", security:"any", ignore_cert:false,
+                   clipboard:"both", layout:"en-us-qwerty", note:""});
+    renderRDP();
+    const cards = $("rdp-rows").querySelectorAll(".rdp");
+    cards[cards.length - 1].querySelector("input").focus();
+  });
+
+  $("save-rdp").addEventListener("click", function(){
+    const list = rdpDraft.map(t => Object.assign({}, t, {
+      name: (t.name || "").trim(), host: (t.host || "").trim(), domain: (t.domain || "").trim(), note: (t.note || "").trim()
+    })).filter(t => t.name || t.host || (t.users || []).length);
+    save($("save-rdp"), $("rdp-msg"), {rdp: list}).then(ok => { if (ok) loadGuacd(); });
+  });
+
+  async function loadGuacd(){
+    const {data} = await api("/rdp/api/status");
+    const box = $("guacd"), text = $("guacd-text");
+    box.className = "guacd";
+    if (!data || !data.ok){ text.textContent = "无法获取 guacd 状态。"; return; }
+    const v = data.version ? "guacd " + data.version : "guacd";
+    if (data.state === "running"){
+      box.classList.add("ok");
+      text.textContent = v + (data.external ? "（外部，" : " 运行中（由网关管理，") + data.addr + "）· 当前 " + data.sessions + " 个远程桌面会话";
+    } else if (data.state === "idle"){
+      text.textContent = v + " 尚未启动：配置并打开第一个远程桌面时自动启动。";
+    } else {
+      box.classList.add("bad");
+      text.textContent = v + " 不可用：" + (data.error || "未知原因");
+    }
+  }
+
   // ---- sessions -----------------------------------------------------------
 
   async function loadSessions(){
@@ -879,7 +1019,7 @@
     }
   }
 
-  loadConfig(); loadSessions();
+  loadConfig(); loadSessions(); loadGuacd();
   setInterval(loadSessions, 30000);
 })();
 

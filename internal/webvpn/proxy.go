@@ -119,6 +119,8 @@ type Handler struct {
 	log   *log.Logger
 	// trust holds the upstream certificates a user has confirmed by hand.
 	trust *trustStore
+	// desktops lists the remote desktops an account may open.
+	desktops func(email string) []Desktop
 	// jars hold the domain-scoped cookies that single sign-on depends on.
 	jars *sessionJars
 	// pages remember where each browser is, for requests that carry the

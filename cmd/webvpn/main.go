@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/xiaoxin2016/wvpn/internal/auth"
+	"github.com/xiaoxin2016/wvpn/internal/rdp"
 	"github.com/xiaoxin2016/wvpn/internal/store"
 	"github.com/xiaoxin2016/wvpn/internal/webvpn"
 )
@@ -64,6 +65,8 @@ type config struct {
 	configPath    string
 	passkeyPath   string
 	dataKeyPath   string
+	guacdBin      string
+	guacdAddr     string
 	magicFile     string
 	defaultDomain string
 	allowUsers    string
@@ -116,6 +119,10 @@ func main() {
 		"file holding users' passkeys (default: webvpn-passkeys.json next to -config)")
 	flag.StringVar(&c.dataKeyPath, "data-key", "",
 		"file holding the key that seals the passkey file (default: webvpn-data.key beside -config, created on first run); the "+dataKeyEnv+" environment variable, base64, takes precedence")
+	flag.StringVar(&c.guacdBin, "guacd", "",
+		"guacd executable for remote desktops, started and supervised by the gateway on a loopback port (default: guacd from $PATH or /usr/sbin)")
+	flag.StringVar(&c.guacdAddr, "guacd-addr", "",
+		"host:port of a guacd the operator runs instead; the gateway then starts none")
 	flag.StringVar(&c.magicFile, "magic-file", "",
 		"file holding the word that reopens e-mail sign-in for an account with a passkey (default: magic.txt next to the executable)")
 	flag.StringVar(&c.defaultDomain, "default-domain", "", "initial default e-mail domain, e.g. test.com")
@@ -272,6 +279,38 @@ func run(c config, logger *log.Logger) error {
 		handler = manager.Require(gateway)
 		manager.SetFallback(handler)
 		manager.Routes(mux)
+
+		// Remote desktops. guacd is a child of this process, on loopback,
+		// started once a desktop is configured or first opened.
+		daemon := rdp.NewDaemon(rdp.DaemonOptions{Bin: c.guacdBin, Addr: c.guacdAddr, Logger: logger})
+		defer daemon.Close()
+		desktops := rdp.New(rdp.Options{
+			Store:    cfg,
+			Daemon:   daemon,
+			Identity: identity{manager},
+			CheckTarget: func(_ context.Context, host string) error {
+				return guard.CheckHostLists(host)
+			},
+			ClientIP: manager.ClientIP,
+			Logger:   logger,
+		})
+		desktops.Routes(mux, func(h http.Handler) http.Handler { return manager.GatewayOnly(manager.Require(h)) })
+		gateway.SetDesktops(func(email string) []webvpn.Desktop {
+			var out []webvpn.Desktop
+			for _, d := range desktops.Desktops(email) {
+				out = append(out, webvpn.Desktop{ID: d.ID, Name: d.Name, Note: d.Note})
+			}
+			return out
+		})
+		if len(cfg.Get().RDP) > 0 {
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				if _, err := daemon.Start(ctx); err != nil {
+					logger.Printf("warning: remote desktops are configured but guacd is not running: %v", err)
+				}
+			}()
+		}
 	}
 	mux.Handle("/", handler)
 

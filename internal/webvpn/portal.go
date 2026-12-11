@@ -5,6 +5,7 @@ import (
 	"embed"
 	"html/template"
 	"net/http"
+	"net/url"
 	"time"
 )
 
@@ -65,7 +66,22 @@ type portalCategory struct {
 	Items []portalItem
 }
 
+// Desktop is a remote desktop listed on the portal.
+type Desktop struct {
+	ID   string
+	Name string
+	Note string
+}
+
+type portalDesktop struct {
+	Name string
+	Note string
+	Href string
+	Icon string
+}
+
 type portalData struct {
+	Desktops   []portalDesktop
 	Name       string
 	Email      string
 	Admin      bool
@@ -84,6 +100,13 @@ func (h *Handler) servePortal(w http.ResponseWriter, r *http.Request) {
 	}
 	if h.opts.Identity != nil {
 		data.Email, data.Admin, data.SignedIn = h.opts.Identity.User(r)
+	}
+	if h.desktops != nil && data.SignedIn {
+		for _, d := range h.desktops(data.Email) {
+			data.Desktops = append(data.Desktops, portalDesktop{
+				Name: d.Name, Note: d.Note, Href: "/rdp/?t=" + url.QueryEscape(d.ID), Icon: firstRune(d.Name),
+			})
+		}
 	}
 	for _, c := range h.opts.Portal.categories() {
 		pc := portalCategory{Name: c.Name}
@@ -134,6 +157,9 @@ func (h *Handler) SetIdentity(id Identity, sessionCookie string) {
 	h.opts.Identity = id
 	h.opts.SessionCookie = sessionCookie
 }
+
+// SetDesktops supplies the remote desktops an account may open, for the portal.
+func (h *Handler) SetDesktops(fn func(email string) []Desktop) { h.desktops = fn }
 
 // SetClientIP names where a request's browser is, for the targets the operator
 // chooses to tell.

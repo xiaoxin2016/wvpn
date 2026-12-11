@@ -52,6 +52,8 @@ type Config struct {
 	// Headers are request headers added to what the gateway sends particular
 	// sites.
 	Headers []HeaderRule `json:"headers"`
+	// RDP lists the remote desktops users may open in the browser.
+	RDP []RDPTarget `json:"rdp"`
 	// Policy holds the runtime knobs an operator tunes without a restart.
 	Policy Policy `json:"policy"`
 }
@@ -380,6 +382,7 @@ func normalizeConfig(c Config) Config {
 	}
 	c.SSO.Hosts = cleanPatterns(c.SSO.Hosts)
 	c.Headers = normalizeHeaderRules(c.Headers)
+	c.RDP = normalizeRDPTargets(c.RDP)
 
 	if c.Policy.SessionMinutes < 0 {
 		c.Policy.SessionMinutes = 0
@@ -458,6 +461,10 @@ func (c Config) clone() Config {
 	c.Access.Sites = append([]string(nil), c.Access.Sites...)
 	c.SSO.Hosts = append([]string(nil), c.SSO.Hosts...)
 	c.Headers = append([]HeaderRule(nil), c.Headers...)
+	c.RDP = append([]RDPTarget(nil), c.RDP...)
+	for i := range c.RDP {
+		c.RDP[i].Users = append([]string(nil), c.RDP[i].Users...)
+	}
 	groups := make([]Group, len(c.Bookmarks))
 	copy(groups, c.Bookmarks)
 	for i := range groups {
@@ -535,6 +542,9 @@ func Validate(c Config) error {
 		return fmt.Errorf("按域名生效时 SSO 域名清单不能为空")
 	}
 	if err := validateHeaderRules(c.Headers); err != nil {
+		return err
+	}
+	if err := validateRDPTargets(c.RDP); err != nil {
 		return err
 	}
 	if n := c.Policy.SessionMinutes; n != 0 && (n < MinSessionMinutes || n > MaxSessionMinutes) {
@@ -672,8 +682,10 @@ func (s *Store) save() error {
 }
 
 var (
-	domainRe  = regexp.MustCompile(`^[a-z0-9]([a-z0-9\-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9\-]*[a-z0-9])?)+$`)
-	patternRe = regexp.MustCompile(`^[a-z0-9!#$%&'*+/=?^_` + "`" + `{|}~.\-@\[\]]+$`)
+	// hostLabelRe is a single-label host name, as an intranet machine often has.
+	hostLabelRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9\-]*[a-z0-9])?$`)
+	domainRe    = regexp.MustCompile(`^[a-z0-9]([a-z0-9\-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9\-]*[a-z0-9])?)+$`)
+	patternRe   = regexp.MustCompile(`^[a-z0-9!#$%&'*+/=?^_` + "`" + `{|}~.\-@\[\]]+$`)
 )
 
 // NormalizeEmail turns what the user typed into a full address, applying the
