@@ -118,7 +118,7 @@ func main() {
 	flag.StringVar(&c.passkeyPath, "passkeys", "",
 		"file holding users' passkeys (default: webvpn-passkeys.json next to -config)")
 	flag.StringVar(&c.dataKeyPath, "data-key", "",
-		"file holding the key that seals the passkey file (default: webvpn-data.key beside -config, created on first run); the "+dataKeyEnv+" environment variable, base64, takes precedence")
+		"file holding the key that seals the passkey file and the configuration's SMTP password and TLS key (default: webvpn-data.key beside -config, created on first run); the "+dataKeyEnv+" environment variable, base64, takes precedence")
 	flag.StringVar(&c.guacdBin, "guacd", "",
 		"guacd executable for remote desktops, started and supervised by the gateway on a loopback port (default: guacd from $PATH or /usr/sbin)")
 	flag.StringVar(&c.guacdAddr, "guacd-addr", "",
@@ -181,14 +181,21 @@ func run(c config, logger *log.Logger) error {
 		return err
 	}
 
+	// The data key seals what is secret at rest: the passkey file, and the
+	// SMTP password and TLS private key in the configuration.
+	key, err := dataKey(c, logger)
+	if err != nil {
+		return err
+	}
+
 	// One JSON file holds everything an admin can change at runtime: who may
 	// sign in, which sites are reachable, how targets are addressed, and the
 	// portal's bookmarks.
-	cfg, err := store.LoadStore(c.configPath, store.Config{
+	cfg, err := store.LoadSealedStore(c.configPath, store.Config{
 		DefaultDomain: c.defaultDomain,
 		AllowedUsers:  splitCSV(c.allowUsers),
 		Admins:        splitCSV(c.admins),
-	})
+	}, key)
 	if err != nil {
 		return err
 	}
@@ -269,7 +276,7 @@ func run(c config, logger *log.Logger) error {
 	if c.noAuth {
 		logger.Print("warning: -no-auth is set; anyone who can reach this port can use the gateway")
 	} else {
-		manager, err := buildAuth(c, cfg, setupToken, serveTLS, logger)
+		manager, err := buildAuth(c, cfg, key, setupToken, serveTLS, logger)
 		if err != nil {
 			return err
 		}
@@ -509,11 +516,11 @@ func passkeyPath(c config) string {
 // manager or systemd's LoadCredential would.
 const dataKeyEnv = "WVPN_DATA_KEY"
 
-// dataKey returns the key that seals the passkey file: from the environment,
+// dataKey returns the key that seals what is secret at rest: from the environment,
 // else from its file, else — when there is nothing sealed yet — a new one,
 // written 0600. A sealed file whose key has gone missing stops the start: a
 // fresh key would make every passkey unreadable.
-func dataKey(c config, passkeys string, logger *log.Logger) ([]byte, error) {
+func dataKey(c config, logger *log.Logger) ([]byte, error) {
 	if v := strings.TrimSpace(os.Getenv(dataKeyEnv)); v != "" {
 		key, err := base64.StdEncoding.DecodeString(v)
 		if err != nil || len(key) != auth.DataKeySize {
@@ -539,8 +546,13 @@ func dataKey(c config, passkeys string, logger *log.Logger) ([]byte, error) {
 	case !errors.Is(err, os.ErrNotExist):
 		return nil, fmt.Errorf("reading the data key: %w", err)
 	}
-	if auth.PasskeyFileSealed(passkeys) {
-		return nil, fmt.Errorf("%s is sealed, but its key %s is missing: restore the key file (or set %s); a new key would make every passkey unreadable", passkeys, path, dataKeyEnv)
+	for _, f := range []struct {
+		path   string
+		sealed bool
+	}{{passkeyPath(c), auth.PasskeyFileSealed(passkeyPath(c))}, {c.configPath, store.ConfigSealed(c.configPath)}} {
+		if f.sealed {
+			return nil, fmt.Errorf("%s holds sealed data, but the data key %s is missing: restore the key file (or set %s); a new key would leave it unreadable", f.path, path, dataKeyEnv)
+		}
 	}
 	key := make([]byte, auth.DataKeySize)
 	if _, err := rand.Read(key); err != nil {
@@ -601,17 +613,13 @@ func magicPath(c config, logger *log.Logger) string {
 	return path
 }
 
-func buildAuth(c config, cfg *store.Store, setupToken string, serveTLS bool, logger *log.Logger) (*auth.Manager, error) {
+func buildAuth(c config, cfg *store.Store, key []byte, setupToken string, serveTLS bool, logger *log.Logger) (*auth.Manager, error) {
 	mailer, err := buildMailer(c, cfg, setupToken != "", logger)
 	if err != nil {
 		return nil, err
 	}
 
 	passkeys := passkeyPath(c)
-	key, err := dataKey(c, passkeys, logger)
-	if err != nil {
-		return nil, err
-	}
 
 	return auth.New(auth.Options{
 		Store:             cfg,

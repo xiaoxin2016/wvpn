@@ -211,7 +211,7 @@ func (d *Daemon) runOnce(bin string) error {
 	// -f stays in the foreground, so the gateway owns the process; its log
 	// goes to stderr, which is folded into the gateway's own.
 	cmd := exec.Command(bin, "-f", "-b", "127.0.0.1", "-l", strconv.Itoa(port), "-L", "info")
-	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C.UTF-8"}
+	cmd.Env = guacdEnv()
 	setParentDeath(cmd)
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
@@ -280,6 +280,19 @@ func (d *Daemon) awaitListening(addr string, exited <-chan error) error {
 		time.Sleep(100 * time.Millisecond)
 	}
 	return errors.New("guacd 10 秒内没有开始监听")
+}
+
+// guacdEnv is the environment guacd starts with: only what it needs to find
+// its libraries and format its log. Nothing else of the gateway's — the data
+// key may be among it — is passed on.
+func guacdEnv() []string {
+	env := []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C.UTF-8"}
+	for _, k := range []string{"LD_LIBRARY_PATH", "TZ"} {
+		if v, ok := os.LookupEnv(k); ok {
+			env = append(env, k+"="+v)
+		}
+	}
+	return env
 }
 
 func freePort() (int, error) {

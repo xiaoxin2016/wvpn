@@ -15,8 +15,10 @@
   ];
   const PRESETS = {
     fast:     {depth: "16", wallpaper: 0, theming: 0, font_smoothing: 0, desktop_composition: 0, full_window_drag: 0, menu_animations: 0, lossless: 0},
-    balanced: {depth: "24", wallpaper: 0, theming: 1, font_smoothing: 1, desktop_composition: 0, full_window_drag: 0, menu_animations: 0, lossless: 0},
-    quality:  {depth: "32", wallpaper: 1, theming: 1, font_smoothing: 1, desktop_composition: 1, full_window_drag: 1, menu_animations: 1, lossless: 0},
+    // The default: what makes a desktop look like itself, without the
+    // animations that cost bandwidth for little.
+    recommended: {depth: "24", wallpaper: 1, theming: 1, font_smoothing: 1, desktop_composition: 0, full_window_drag: 0, menu_animations: 0, lossless: 1},
+    quality:  {depth: "32", wallpaper: 1, theming: 1, font_smoothing: 1, desktop_composition: 1, full_window_drag: 1, menu_animations: 1, lossless: 1},
   };
   const PRESET_KEYS = ["wallpaper", "theming", "font_smoothing", "desktop_composition", "full_window_drag", "menu_animations", "lossless"];
 
@@ -121,7 +123,8 @@
 
     const res = select("wvrdp-res", [["auto", "自适应窗口"], ["1280x720", "1280 × 720"], ["1366x768", "1366 × 768"],
       ["1600x900", "1600 × 900"], ["1920x1080", "1920 × 1080"], ["2560x1440", "2560 × 1440"]], prefs.resolution || "auto");
-    const preset = select("wvrdp-preset", [["fast", "流畅（低带宽）"], ["balanced", "均衡"], ["quality", "高质量"], ["custom", "自定义"]], prefs.preset || "balanced");
+    const preset = select("wvrdp-preset", [["recommended", "推荐"], ["fast", "流畅（低带宽）"], ["quality", "高质量（全部效果）"], ["custom", "自定义"]],
+      PRESETS[prefs.preset] || prefs.preset === "custom" ? prefs.preset : "recommended");
     const depth = select("wvrdp-depth", [["16", "16 位（省带宽）"], ["24", "24 位"], ["32", "32 位（真彩色）"]], prefs.depth || "24");
     const scale = select("wvrdp-scale", [["100", "100%"], ["125", "125%"], ["150", "150%"], ["200", "200%"]], prefs.scale || "100");
     const layouts = select("wvrdp-layout", (m.layouts || []).map((l) => [l.id, l.name]), prefs.layout || layout || "en-us-qwerty");
@@ -140,7 +143,8 @@
     if (preset.value === "custom") PRESET_KEYS.forEach((k) => { checks[k].checked = !!prefs[k]; });
     else applyPreset(preset.value);
     checks.audio.checked = !!prefs.audio;
-    checks.hidpi.checked = !!prefs.hidpi;
+    // Sharp text on high-density screens unless the user has said otherwise.
+    checks.hidpi.checked = prefs.hidpi === undefined ? true : !!prefs.hidpi;
     preset.addEventListener("change", () => applyPreset(preset.value));
     [depth].concat(PRESET_KEYS.map((k) => checks[k])).forEach((x) => x.addEventListener("change", () => { preset.value = "custom"; }));
 
