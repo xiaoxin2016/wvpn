@@ -88,12 +88,9 @@ jobs:
           date="$(git show -s --format=%cI HEAD)"
           mkdir -p dist
 
-          # A static binary per platform. -trimpath keeps build paths out of
+          # Releases are Linux x86_64 only. -trimpath keeps build paths out of
           # the artifact so the same source produces the same bytes.
-          for target in \
-            linux/amd64 linux/arm64 \
-            darwin/amd64 darwin/arm64 \
-            windows/amd64; do
+          for target in linux/amd64; do
             os="${target%/*}"
             arch="${target#*/}"
             name="webvpn"

@@ -45,14 +45,14 @@ go build -o webvpn ./cmd/webvpn
 ```
 
 打版本时推一个 `v` 开头的 tag，GitHub Actions（`.github/workflows/release.yml`）会跑
-`go vet` 与全量测试，再交叉编译 linux/darwin/windows 各架构的静态二进制并发布 Release：
+`go vet` 与全量测试，再编译 Linux x86_64（amd64）静态二进制并发布 Release（只发布这一个平台）：
 
 ```bash
 git tag -a v0.1.0 -m "v0.1.0"
 git push origin v0.1.0
 ```
 
-产物为 `webvpn_<tag>_<os>_<arch>.tar.gz`（Windows 为 `.zip`）以及 `SHA256SUMS`，
+产物为 `webvpn_<tag>_linux_amd64.tar.gz` 以及 `SHA256SUMS`，
 版本号、commit 与构建时间通过 `-ldflags` 注入，可用 `-version` 查看。
 linux/amd64 的产物内置 guacd：工作流先运行 `scripts/build-guacd-bundle.sh`（需要 Docker，在固定摘要的
 AlmaLinux 8 镜像里编译），生成 `internal/rdp/bundle/guacd-linux-amd64.tar.gz`（不入库），再用
