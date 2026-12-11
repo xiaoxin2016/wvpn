@@ -30,7 +30,7 @@
 
 ### 1. 取二进制
 
-从 [Releases](https://github.com/xiaoxin2016/wvpn/releases) 下载对应平台的压缩包（附 `SHA256SUMS`），或自行构建：
+从 [Releases](https://github.com/xiaoxin2016/wvpn/releases) 下载 Linux x86_64 压缩包（附 `SHA256SUMS`；只发布这一个平台），或自行构建：
 
 ```bash
 go build -o webvpn ./cmd/webvpn        # 不含内置 guacd；带上它的构建见 docs/internals.md「构建与发布」
