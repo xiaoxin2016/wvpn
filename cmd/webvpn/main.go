@@ -5,7 +5,9 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -61,6 +63,7 @@ type config struct {
 	noAuth        bool
 	configPath    string
 	passkeyPath   string
+	dataKeyPath   string
 	magicFile     string
 	defaultDomain string
 	allowUsers    string
@@ -111,6 +114,8 @@ func main() {
 	flag.StringVar(&c.configPath, "config", "webvpn-config.json", "file holding the admin-editable access policy")
 	flag.StringVar(&c.passkeyPath, "passkeys", "",
 		"file holding users' passkeys (default: webvpn-passkeys.json next to -config)")
+	flag.StringVar(&c.dataKeyPath, "data-key", "",
+		"file holding the key that seals the passkey file (default: webvpn-data.key beside -config, created on first run); the "+dataKeyEnv+" environment variable, base64, takes precedence")
 	flag.StringVar(&c.magicFile, "magic-file", "",
 		"file holding the word that reopens e-mail sign-in for an account with a passkey (default: magic.txt next to the executable)")
 	flag.StringVar(&c.defaultDomain, "default-domain", "", "initial default e-mail domain, e.g. test.com")
@@ -442,6 +447,66 @@ func passkeyPath(c config) string {
 	return filepath.Join(filepath.Dir(c.configPath), "webvpn-passkeys.json")
 }
 
+// dataKeyEnv supplies the data key from outside the file system, as a secret
+// manager or systemd's LoadCredential would.
+const dataKeyEnv = "WVPN_DATA_KEY"
+
+// dataKey returns the key that seals the passkey file: from the environment,
+// else from its file, else — when there is nothing sealed yet — a new one,
+// written 0600. A sealed file whose key has gone missing stops the start: a
+// fresh key would make every passkey unreadable.
+func dataKey(c config, passkeys string, logger *log.Logger) ([]byte, error) {
+	if v := strings.TrimSpace(os.Getenv(dataKeyEnv)); v != "" {
+		key, err := base64.StdEncoding.DecodeString(v)
+		if err != nil || len(key) != auth.DataKeySize {
+			return nil, fmt.Errorf("%s must be %d bytes in base64 (openssl rand -base64 %d)", dataKeyEnv, auth.DataKeySize, auth.DataKeySize)
+		}
+		return key, nil
+	}
+	path := c.dataKeyPath
+	if path == "" {
+		path = filepath.Join(filepath.Dir(c.configPath), "webvpn-data.key")
+	}
+	data, err := os.ReadFile(path)
+	switch {
+	case err == nil:
+		key, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(data)))
+		if err != nil || len(key) != auth.DataKeySize {
+			return nil, fmt.Errorf("%s does not hold a %d-byte key in base64", path, auth.DataKeySize)
+		}
+		if info, err := os.Stat(path); err == nil && info.Mode().Perm()&0o077 != 0 {
+			logger.Printf("warning: %s is readable by other users (mode %v); chmod 600 it", path, info.Mode().Perm())
+		}
+		return key, nil
+	case !errors.Is(err, os.ErrNotExist):
+		return nil, fmt.Errorf("reading the data key: %w", err)
+	}
+	if auth.PasskeyFileSealed(passkeys) {
+		return nil, fmt.Errorf("%s is sealed, but its key %s is missing: restore the key file (or set %s); a new key would make every passkey unreadable", passkeys, path, dataKeyEnv)
+	}
+	key := make([]byte, auth.DataKeySize)
+	if _, err := rand.Read(key); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return nil, err
+	}
+	// O_EXCL: never overwrite a key another process has just written.
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("creating the data key: %w", err)
+	}
+	if _, err := f.WriteString(base64.StdEncoding.EncodeToString(key) + "\n"); err != nil {
+		f.Close()
+		return nil, err
+	}
+	if err := f.Close(); err != nil {
+		return nil, err
+	}
+	logger.Printf("created the data key %s; back it up apart from the passkey file — without it the passkeys cannot be read", path)
+	return key, nil
+}
+
 // magicPath finds the magic word: magic.txt beside the executable unless a
 // file is named. It is read on every use, so it is only checked here to say
 // what the operator has set up.
@@ -484,13 +549,20 @@ func buildAuth(c config, cfg *store.Store, setupToken string, serveTLS bool, log
 		return nil, err
 	}
 
+	passkeys := passkeyPath(c)
+	key, err := dataKey(c, passkeys, logger)
+	if err != nil {
+		return nil, err
+	}
+
 	return auth.New(auth.Options{
 		Store:             cfg,
 		Mailer:            mailer,
 		MailSubject:       c.mailSubject,
 		MailNotice:        mailNotice(c, cfg),
 		SetupToken:        setupToken,
-		PasskeyPath:       passkeyPath(c),
+		PasskeyPath:       passkeys,
+		PasskeyKey:        key,
 		MagicFile:         magicPath(c, logger),
 		PublicHTTPS:       cfg.PublicHTTPS,
 		SessionTTL:        c.sessionTTL,

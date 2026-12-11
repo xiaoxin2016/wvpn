@@ -23,7 +23,8 @@
 | `-max-rewrite-bytes` | `8MiB` | 超过此大小的响应体不改写，直接透传 |
 | `-no-auth` | `false` | 关闭登录（仅供开发） |
 | `-config` | `webvpn-config.json` | 管理后台可写的策略文件 |
-| `-passkeys` | `-config` 同目录下的 `webvpn-passkeys.json` | 用户的 Passkey（0600），与策略文件一起备份 |
+| `-passkeys` | `-config` 同目录下的 `webvpn-passkeys.json` | 用户的 Passkey，AES-256-GCM 加密保存（0600），与策略文件一起备份 |
+| `-data-key` | `-config` 同目录下的 `webvpn-data.key` | 加密 Passkey 文件的密钥（0600，首次启动自动生成）；环境变量 `WVPN_DATA_KEY`（base64）优先，见 [Passkey 文件的加密](#passkey-文件的加密) |
 | `-magic-file` | 程序所在目录下的 `magic.txt` | 让已配置 Passkey 的账号退回邮箱验证码登录的 magic word，见 [Passkey](#passkey) |
 | `-default-domain` / `-allow-user` / `-admin` | — | 策略文件不存在时的初始值 |
 | `-session-ttl` / `-code-ttl` | `1h` / `5m` | 会话与验证码有效期；会话有效期之后由后台接管 |
@@ -333,5 +334,23 @@ chmod 600 /opt/webvpn/magic.txt
 重复敲 magic word 不会绕过重发间隔。
 
 管理员后台目前看不到、也删不了用户的 Passkey。用户丢了全部设备时，用 magic word + 邮箱验证码登录后，
-在账号安全页删掉丢失的设备即可；也可以由运维直接编辑 `webvpn-passkeys.json`。
+在账号安全页删掉丢失的设备即可。`webvpn-passkeys.json` 是加密的，不能直接手工编辑。
+
+### Passkey 文件的加密
+
+`webvpn-passkeys.json` 里没有私钥（私钥只在用户设备上），但它决定谁能登录：能改写它的人可以往某个账号里
+加一把自己的公钥，从而冒充这个用户；它也记录了员工邮箱和设备备注。因此整个文件用 **AES-256-GCM** 加密保存：
+没有密钥读不出内容，被改动过任何一个字节都会被拒绝加载（网关拒绝启动）。
+
+- **密钥来源**：环境变量 `WVPN_DATA_KEY`（32 字节的 base64，例如 `openssl rand -base64 32` 的输出）优先；
+  否则读 `-data-key` 指定的文件（默认 `-config` 同目录的 `webvpn-data.key`）。两者都没有、且还没有加密过的
+  Passkey 文件时，首次启动自动生成密钥文件（0600）并写日志。
+- **迁移**：之前版本留下的明文 Passkey 文件，在首次启动时读入并立即加密改写，无需手工操作。
+- **密钥丢失**：Passkey 文件已经加密、却找不到密钥时，网关**拒绝启动**，而不会新建一把密钥——那样会让所有
+  Passkey 永久无法读取。恢复原密钥文件（或设置环境变量）即可。
+- **备份**：密钥与 Passkey 文件**分开备份**。只拿到其中一个，既读不出内容，也改不了内容；两个都丢了，所有
+  Passkey 作废，用户需要用 magic word + 邮箱验证码登录后重新添加。
+- **局限**：密钥文件与 Passkey 文件放在同一目录、属同一个用户时，能读写这个目录的人同时拿得到两者。
+  要真正隔离，把密钥放到别处（例如只有 root 可写、服务账号只读的位置），或用 `WVPN_DATA_KEY` 由密钥管理系统、
+  systemd `LoadCredential` 等注入。
 

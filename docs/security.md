@@ -40,6 +40,9 @@
     在一台登录过某个 Passkey 账号的浏览器上敲出 magic word，会直接向该账号发出验证码，并显示它的邮箱地址。
 15. **删除 Passkey 不会结束已经用它登录的会话**，会话按有效期自然到期，或由管理员在「活动会话」里注销。
 16. **Passkey 绑定门户主机名**，路径/WRD 模式下不提供（被代理页面与登录页同源）。
+17. **Passkey 文件用 AES-256-GCM 加密并防篡改**，密钥默认在 `-config` 同目录的 `webvpn-data.key`。与 Passkey 文件
+    放在一起时，只防得住单独拷走或改动 Passkey 文件；要防住能读写整个目录的人，把密钥放到别处或用
+    `WVPN_DATA_KEY` 注入。`webvpn-config.json` 中的 SMTP 密码与证书私钥目前仍是明文，请保持 0600。
 
 它**不能**替代真正的 VPN：只处理 HTTP 语义的流量，不承载任意 TCP/UDP；
 对强依赖自身域名、使用 Service Worker、WebAssembly 里硬编码地址或做 TLS pinning 的站点会失效。
