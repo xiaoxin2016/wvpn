@@ -24,7 +24,7 @@ import (
 	"golang.org/x/net/websocket"
 )
 
-//go:embed assets/rdp.html assets/rdp.js assets/guacamole-common.js
+//go:embed assets/rdp.html assets/rdp.js assets/connect.js assets/guacamole-common.js
 var assets embed.FS
 
 var pageTmpl = template.Must(template.ParseFS(assets, "assets/rdp.html"))
@@ -40,8 +40,12 @@ type Options struct {
 	Daemon   *Daemon
 	Identity Identity
 	// CheckTarget applies the operator's command-line host policy to a
-	// target's address before guacd is asked to connect to it.
+	// listed desktop before guacd is asked to connect to it.
 	CheckTarget func(ctx context.Context, host string) error
+	// CheckDirect applies the whole access policy — the console's site rules,
+	// the command-line lists and the internal-address guard, on the resolved
+	// addresses too — to a host a user typed.
+	CheckDirect func(ctx context.Context, host string) error
 	ClientIP    func(*http.Request) string
 	Logger      *log.Logger
 }
@@ -64,8 +68,10 @@ type Handler struct {
 type ticket struct {
 	email   string
 	target  store.RDPTarget
+	direct  bool
 	params  connectParams
 	expires time.Time
+	used    bool
 }
 
 const (
@@ -103,6 +109,7 @@ func (h *Handler) Routes(mux *http.ServeMux, wrap func(http.Handler) http.Handle
 	route("GET /rdp/api/status", h.serveStatus)
 	route("GET /rdp/tunnel", h.serveTunnel)
 	route("GET /rdp/assets/rdp.js", h.serveAsset("assets/rdp.js"))
+	route("GET /rdp/assets/connect.js", h.serveAsset("assets/connect.js"))
 	route("GET /rdp/assets/guacamole-common.js", h.serveGuacJS)
 }
 
@@ -126,44 +133,76 @@ func (h *Handler) Desktops(email string) []Desktop {
 }
 
 type pageData struct {
-	Desktop Desktop
-	Email   string
-	Layouts []store.RDPLayout
-	Config  string
+	Name   string
+	Config string
+	Error  string
 }
 
+// servePage is the desktop itself, opened in a tab of its own by the portal's
+// connect card. The ticket names the connection; the page only shows it.
 func (h *Handler) servePage(w http.ResponseWriter, r *http.Request) {
 	email, _, ok := h.opts.Identity.User(r)
 	if !ok {
 		http.Error(w, "unauthenticated", http.StatusUnauthorized)
 		return
 	}
-	t, ok := h.opts.Store.RDPTarget(r.URL.Query().Get("t"), email)
-	if !ok {
-		http.Error(w, "没有这个远程桌面，或您无权使用。", http.StatusNotFound)
-		return
-	}
-	d := Desktop{ID: t.ID, Name: t.Name, Note: t.Note, Domain: t.Domain, Layout: t.Layout, Clipboard: t.Clipboard}
-	cfg, _ := json.Marshal(map[string]any{"id": t.ID, "name": t.Name, "domain": t.Domain, "layout": t.Layout,
-		"copy": t.AllowsCopy(), "paste": t.AllowsPaste()})
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'")
-	if err := pageTmpl.Execute(w, pageData{Desktop: d, Email: email, Layouts: store.RDPLayouts, Config: string(cfg)}); err != nil {
+
+	id := r.URL.Query().Get("ticket")
+	h.mu.Lock()
+	tk, ok := h.tickets[id]
+	ok = ok && !tk.used && tk.email == email && time.Now().Before(tk.expires)
+	var t store.RDPTarget
+	var p connectParams
+	if ok {
+		t, p = tk.target, tk.params
+	}
+	h.mu.Unlock()
+	data := pageData{Name: "远程桌面"}
+	if !ok {
+		data.Error = "这个连接已经失效。请回到门户，重新打开远程桌面。"
+	} else {
+		data.Name = t.Name
+		cfg, _ := json.Marshal(map[string]any{
+			"ticket": id, "name": t.Name, "copy": t.AllowsCopy(), "paste": t.AllowsPaste(),
+			"auto": p.AutoResize, "scale": p.Scale,
+		})
+		data.Config = string(cfg)
+	}
+	if err := pageTmpl.Execute(w, data); err != nil {
 		h.log.Printf("rdp: rendering page: %v", err)
 	}
 }
 
+// layoutView is a layout for the connect card.
+type directView struct {
+	Enabled   bool   `json:"enabled"`
+	Clipboard string `json:"clipboard"`
+	Layout    string `json:"layout"`
+}
+
+// serveTargets tells the portal's connect card what it may offer.
 func (h *Handler) serveTargets(w http.ResponseWriter, r *http.Request) {
 	email, _, ok := h.opts.Identity.User(r)
 	if !ok {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "desktops": h.Desktops(email)})
+	d := h.opts.Store.RDPDirectSettings()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"desktops": h.Desktops(email),
+		"layouts":  store.RDPLayouts,
+		"direct":   directView{Enabled: !d.Off, Clipboard: d.Clipboard, Layout: d.Layout},
+	})
 }
+
+// DirectEnabled reports whether users may type a host, for the portal.
+func (h *Handler) DirectEnabled() bool { return !h.opts.Store.RDPDirectSettings().Off }
 
 // serveStatus tells administrators how guacd is doing.
 func (h *Handler) serveStatus(w http.ResponseWriter, r *http.Request) {
@@ -175,7 +214,7 @@ func (h *Handler) serveStatus(w http.ResponseWriter, r *http.Request) {
 	// lets the console show at once whether it can, rather than when the
 	// first user tries.
 	if st := h.opts.Daemon.Status(); st["state"] == "idle" && len(h.opts.Store.Get().RDP) > 0 {
-		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_, _ = h.opts.Daemon.Start(ctx)
 		cancel()
 	}
@@ -192,7 +231,10 @@ func (h *Handler) serveStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 type connectRequest struct {
+	// Target is a listed desktop's id; Host, instead, an address typed into
+	// the portal.
 	Target   string `json:"target"`
+	Host     string `json:"host"`
 	Username string `json:"username"`
 	Password string `json:"password"`
 	Domain   string `json:"domain"`
@@ -204,6 +246,9 @@ type connectRequest struct {
 	DPI        int  `json:"dpi"`
 	ColorDepth int  `json:"color_depth"`
 	AutoResize bool `json:"auto_resize"`
+	// Scale is how much the page shrinks the desktop to show it, when the
+	// desktop was sized in device pixels.
+	Scale float64 `json:"scale"`
 
 	Wallpaper          bool `json:"wallpaper"`
 	Theming            bool `json:"theming"`
@@ -219,7 +264,7 @@ func (req connectRequest) params() (connectParams, error) {
 	p := connectParams{
 		Username: strings.TrimSpace(req.Username), Password: req.Password,
 		Domain: strings.TrimSpace(req.Domain), Layout: req.Layout, Timezone: req.Timezone,
-		Width: req.Width, Height: req.Height, DPI: req.DPI, ColorDepth: req.ColorDepth, AutoResize: req.AutoResize,
+		Width: req.Width, Height: req.Height, DPI: req.DPI, ColorDepth: req.ColorDepth, AutoResize: req.AutoResize, Scale: req.Scale,
 		Wallpaper: req.Wallpaper, Theming: req.Theming, FontSmoothing: req.FontSmoothing,
 		FullWindowDrag: req.FullWindowDrag, DesktopComposition: req.DesktopComposition,
 		MenuAnimations: req.MenuAnimations, Lossless: req.Lossless, DisableAudio: !req.Audio,
@@ -237,6 +282,11 @@ func (req connectRequest) params() (connectParams, error) {
 		return p, errors.New("分辨率不合法")
 	case p.DPI < 72 || p.DPI > 480:
 		return p, errors.New("DPI 不合法")
+	case p.Scale < 0 || p.Scale > 4:
+		return p, errors.New("缩放比例不合法")
+	}
+	if p.Scale == 0 {
+		p.Scale = 1
 	}
 	switch p.ColorDepth {
 	case 8, 16, 24, 32:
@@ -281,10 +331,36 @@ func (h *Handler) serveConnect(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求格式不正确"})
 		return
 	}
-	t, ok := h.opts.Store.RDPTarget(req.Target, email)
-	if !ok {
-		writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "没有这个远程桌面，或您无权使用"})
-		return
+	var t store.RDPTarget
+	direct := req.Target == ""
+	if !direct {
+		t, ok = h.opts.Store.RDPTarget(req.Target, email)
+		if !ok {
+			writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "没有这个远程桌面，或您无权使用"})
+			return
+		}
+	} else {
+		d := h.opts.Store.RDPDirectSettings()
+		if d.Off {
+			writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "管理员没有开放直连远程桌面，请从「远程桌面」列表中选择"})
+			return
+		}
+		host, port, err := store.ParseRDPAddress(req.Host)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "远程桌面地址不合法：" + err.Error()})
+			return
+		}
+		if h.opts.CheckDirect != nil {
+			if err := h.opts.CheckDirect(r.Context(), host); err != nil {
+				h.log.Printf("rdp: %s may not reach %s: %v", email, host, err)
+				writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "访问策略不允许连接这台主机"})
+				return
+			}
+		}
+		t = d.Target(host, port)
+		if port != 0 {
+			t.Name = net.JoinHostPort(host, fmt.Sprint(port))
+		}
 	}
 	p, err := req.params()
 	if err != nil {
@@ -304,7 +380,7 @@ func (h *Handler) serveConnect(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "服务繁忙，请稍后再试"})
 		return
 	}
-	h.tickets[id] = &ticket{email: email, target: t, params: p, expires: now.Add(ticketTTL)}
+	h.tickets[id] = &ticket{email: email, target: t, direct: direct, params: p, expires: now.Add(ticketTTL)}
 	h.mu.Unlock()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "ticket": id})
 }
@@ -313,11 +389,15 @@ func (h *Handler) takeTicket(id, email string) (*ticket, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	tk, ok := h.tickets[id]
-	delete(h.tickets, id) // one tunnel per ticket
-	if !ok || time.Now().After(tk.expires) || tk.email != email {
+	if !ok || tk.used || time.Now().After(tk.expires) || tk.email != email {
 		return nil, false
 	}
-	return tk, true
+	// One tunnel per ticket. It stays a little longer, spent, so the page can
+	// tell a reload that the connection is gone.
+	tk.used = true
+	cp := *tk
+	tk.params = connectParams{}
+	return &cp, true
 }
 
 // serveTunnel is the WebSocket the browser's Guacamole client talks to.
@@ -387,11 +467,9 @@ func (h *Handler) run(ws *websocket.Conn, r *http.Request, email string, tk *tic
 
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	if h.opts.CheckTarget != nil {
-		if err := h.opts.CheckTarget(ctx, t.Host); err != nil {
-			refuse("网关策略不允许连接这台主机", statusForbidden, err.Error())
-			return
-		}
+	if err := h.allowed(ctx, tk, email); err != nil {
+		refuse("网关策略不允许连接这台主机", statusForbidden, err.Error())
+		return
 	}
 	addr, err := h.opts.Daemon.Start(ctx)
 	if err != nil {
@@ -453,9 +531,12 @@ func (h *Handler) run(ws *websocket.Conn, r *http.Request, email string, tk *tic
 					done <- "the gateway session ended"
 					return
 				}
-				if _, ok := h.opts.Store.RDPTarget(t.ID, email); !ok {
+				check, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				err := h.allowed(check, tk, email)
+				cancel()
+				if err != nil {
 					_ = rl.send(errorInstruction("您已无权使用这个远程桌面", statusForbidden))
-					done <- "access to the desktop was withdrawn"
+					done <- "access to the desktop was withdrawn: " + err.Error()
 					return
 				}
 			case <-stop:
@@ -467,6 +548,27 @@ func (h *Handler) run(ws *websocket.Conn, r *http.Request, email string, tk *tic
 	conn.Close()
 	ws.Close()
 	h.log.Printf("rdp: %s disconnected after %s: %s; %s", who, time.Since(began).Round(time.Second), why, rl.summary())
+}
+
+// allowed applies the policy a connection is under, at its start and for as
+// long as it lasts.
+func (h *Handler) allowed(ctx context.Context, tk *ticket, email string) error {
+	if tk.direct {
+		if h.opts.Store.RDPDirectSettings().Off {
+			return errors.New("typing a host has been turned off")
+		}
+		if h.opts.CheckDirect != nil {
+			return h.opts.CheckDirect(ctx, tk.target.Host)
+		}
+		return nil
+	}
+	if _, ok := h.opts.Store.RDPTarget(tk.target.ID, email); !ok {
+		return errors.New("the desktop is no longer listed for this account")
+	}
+	if h.opts.CheckTarget != nil {
+		return h.opts.CheckTarget(ctx, tk.target.Host)
+	}
+	return nil
 }
 
 func (h *Handler) serveAsset(name string) http.HandlerFunc {

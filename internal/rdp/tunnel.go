@@ -30,6 +30,8 @@ type connectParams struct {
 	// AutoResize follows the browser window: the desktop is resized when the
 	// window is.
 	AutoResize bool
+	// Scale is for the page only: how much to shrink the desktop to show it.
+	Scale float64
 
 	Wallpaper, Theming, FontSmoothing      bool
 	FullWindowDrag, DesktopComposition     bool

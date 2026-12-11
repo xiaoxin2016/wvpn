@@ -1,145 +1,19 @@
-// The remote desktop page: a connect form, then the desktop itself, drawn by
-// the Apache Guacamole client over the gateway's tunnel.
+// The remote desktop page. The portal's connect card has already handed the
+// credentials to the gateway and opened this tab with the ticket for them;
+// this page draws the desktop, through the Apache Guacamole client, and
+// carries keys, the mouse and the clipboard.
 (function () {
   "use strict";
 
-  const cfg = JSON.parse(document.body.dataset.config || "{}");
   const $ = (id) => document.getElementById(id);
-  const PREFS = "rdp-prefs:" + cfg.id;
-
-  // ---- the form -------------------------------------------------------------
-
-  const TOGGLES = ["wallpaper", "theming", "font_smoothing", "desktop_composition",
-                   "full_window_drag", "menu_animations", "lossless"];
-  const PRESETS = {
-    fast:     {depth: "16", wallpaper: 0, theming: 0, font_smoothing: 0, desktop_composition: 0, full_window_drag: 0, menu_animations: 0, lossless: 0},
-    balanced: {depth: "24", wallpaper: 0, theming: 1, font_smoothing: 1, desktop_composition: 0, full_window_drag: 0, menu_animations: 0, lossless: 0},
-    quality:  {depth: "32", wallpaper: 1, theming: 1, font_smoothing: 1, desktop_composition: 1, full_window_drag: 1, menu_animations: 1, lossless: 0},
-  };
-
-  function applyPreset(name) {
-    const p = PRESETS[name];
-    if (!p) return;
-    $("depth").value = p.depth;
-    TOGGLES.forEach((k) => { $(k).checked = !!p[k]; });
-  }
-
-  function loadPrefs() {
-    let p = {};
-    try { p = JSON.parse(localStorage.getItem(PREFS) || "{}"); } catch (e) {}
-    $("username").value = p.username || "";
-    $("domain").value = p.domain !== undefined ? p.domain : (cfg.domain || "");
-    $("resolution").value = p.resolution || "auto";
-    $("scale").value = p.scale || "100";
-    $("layout").value = p.layout || cfg.layout || "en-us-qwerty";
-    $("hidpi").checked = !!p.hidpi;
-    $("audio").checked = !!p.audio;
-    $("preset").value = p.preset || "balanced";
-    if ($("preset").value === "custom") {
-      $("depth").value = p.depth || "24";
-      TOGGLES.forEach((k) => { $(k).checked = !!p[k]; });
-    } else {
-      applyPreset($("preset").value);
-    }
-  }
-
-  function savePrefs() {
-    // Never the password.
-    const p = {
-      username: $("username").value.trim(), domain: $("domain").value.trim(),
-      resolution: $("resolution").value, scale: $("scale").value, layout: $("layout").value,
-      hidpi: $("hidpi").checked, audio: $("audio").checked, preset: $("preset").value, depth: $("depth").value,
-    };
-    TOGGLES.forEach((k) => { p[k] = $(k).checked; });
-    try { localStorage.setItem(PREFS, JSON.stringify(p)); } catch (e) {}
-  }
-
-  $("preset").addEventListener("change", () => applyPreset($("preset").value));
-  ["depth"].concat(TOGGLES).forEach((k) => $(k).addEventListener("change", () => { $("preset").value = "custom"; }));
-
-  const POLICY = cfg.copy && cfg.paste ? "可以在本机与远程桌面之间双向复制粘贴<b>纯文本</b>。"
-    : cfg.paste ? "只能把本机的<b>纯文本</b>粘贴到远程桌面，不能从远程桌面复制出来。"
-    : cfg.copy ? "只能从远程桌面复制<b>纯文本</b>到本机，不能把本机内容粘贴进去。"
-    : "管理员已<b>禁用</b>这台远程桌面的剪贴板。";
-  $("policy").innerHTML = "剪贴板：" + POLICY;
-
-  function say(text, err) { $("msg").textContent = text || ""; $("msg").className = "msg" + (err ? " err" : ""); }
-
-  // ---- connecting -------------------------------------------------------------
+  const error = document.body.dataset.error || "";
+  const cfg = error ? {} : JSON.parse(document.body.dataset.config || "{}");
 
   let client = null, tunnel = null, keyboard = null, mouse = null;
-  let password = "", request = null, connected = false, wantClose = false;
-  let dpr = 1, auto = true, fit = true;
-
-  function buildRequest() {
-    const res = $("resolution").value;
-    auto = res === "auto";
-    dpr = $("hidpi").checked ? (window.devicePixelRatio || 1) : 1;
-    let w, h;
-    if (auto) {
-      w = Math.round(window.innerWidth * dpr);
-      h = Math.round(window.innerHeight * dpr);
-    } else {
-      [w, h] = res.split("x").map(Number);
-    }
-    const req = {
-      target: cfg.id,
-      username: $("username").value.trim(),
-      password: password,
-      domain: $("domain").value.trim(),
-      layout: $("layout").value,
-      timezone: (Intl.DateTimeFormat().resolvedOptions().timeZone || ""),
-      width: Math.max(320, w), height: Math.max(240, h),
-      dpi: Math.round(96 * Number($("scale").value) / 100 * (auto ? dpr : 1)),
-      color_depth: Number($("depth").value),
-      auto_resize: auto,
-      audio: $("audio").checked,
-    };
-    TOGGLES.forEach((k) => { req[k] = $(k).checked; });
-    return req;
-  }
-
-  async function connect() {
-    if (!$("username").value.trim()) { say("请输入远程桌面的用户名", true); $("username").focus(); return; }
-    password = $("password").value;
-    savePrefs();
-    request = buildRequest();
-    $("connect").disabled = true;
-    say("正在连接…");
-    const ok = await open();
-    $("connect").disabled = false;
-    if (ok) { say(""); $("password").value = ""; }
-  }
-
-  // open asks the gateway for a ticket and starts the tunnel with it.
-  async function open() {
-    if (auto) {
-      request.width = Math.max(320, Math.round(window.innerWidth * dpr));
-      request.height = Math.max(240, Math.round(window.innerHeight * dpr));
-    }
-    request.password = password;
-    let res, data = {};
-    try {
-      res = await fetch("/rdp/api/connect", {
-        method: "POST", credentials: "same-origin",
-        headers: {"Content-Type": "application/json"}, body: JSON.stringify(request),
-      });
-      data = await res.json();
-    } catch (e) {
-      say("无法连接网关，请检查网络", true);
-      return false;
-    } finally {
-      request.password = "";
-    }
-    if (!res.ok || !data.ok) {
-      if (res.status === 401) { location.reload(); return false; }
-      say(data.error || "连接失败", true);
-      showSetup();
-      return false;
-    }
-    startSession(data.ticket);
-    return true;
-  }
+  let connected = false, wantClose = false;
+  const auto = !!cfg.auto;
+  const factor = cfg.scale > 0 ? cfg.scale : 1; // device pixels per CSS pixel the desktop was sized in
+  let fit = true;
 
   // ---- the session ------------------------------------------------------------
 
@@ -150,8 +24,6 @@
   function startSession(ticket) {
     teardown();
     wantClose = false;
-    $("setup").classList.add("hidden");
-    $("session").classList.remove("hidden");
     $("btn-fit").classList.toggle("hidden", auto);
     overlay("正在连接远程桌面…", "", false);
 
@@ -173,7 +45,7 @@
         const was = connected;
         connected = false;
         if (!wantClose && $("overlay").classList.contains("hidden")) {
-          overlay(was ? "远程桌面已断开" : "未能连接", was ? "连接已经结束。" : "", true);
+          overlay(was ? "远程桌面已断开" : "未能连接", was ? "连接已经结束。如需继续，请回到门户重新打开。" : "", true);
         }
       }
     };
@@ -211,15 +83,27 @@
     connected = false;
   }
 
+  // guacd's own reasons are more precise than its status codes (1.3 reports a
+  // security-mode mismatch as "unauthorized"), so they are read first.
+  const REASONS = [
+    [/authentication failure|login failed|invalid credentials/i, "用户名或密码不正确。"],
+    [/ssl\/tls connection failed|certificate/i, "远程主机的证书不受信任（可能是自签证书）。请联系管理员为这台主机开启「忽略服务器证书」。"],
+    [/security negotiation failed|wrong security type|refused connection/i, "安全模式不匹配：远程主机不支持所选的安全模式（如 NLA）。请联系管理员调整。"],
+    [/unable to connect|connection refused|could not resolve|unreachable/i, "无法连接到远程主机：地址不对、主机未开机，或 3389 端口未开放。"],
+    [/server closed|disconnected/i, "远程主机关闭了连接。"],
+    [/logged off|log ?off/i, "已在远程桌面里注销。"],
+  ];
+
   function describe(status) {
     const msg = (status && status.message) || "";
     // The gateway's own messages are already in Chinese.
-    if (/[一-鿿]/.test(msg)) return msg;
+    if (/[\u4e00-\u9fff]/.test(msg)) return msg;
+    for (const [re, text] of REASONS) if (re.test(msg)) return text + "（" + msg + "）";
     const byCode = {
       0x0203: "远程主机返回错误。", 0x0207: "找不到远程主机，或它没有响应。",
       0x0208: "远程主机不可用，或拒绝了连接。", 0x0209: "这个账号已在别处登录，连接被挤下线。",
       0x020A: "远程会话因长时间无操作而结束。", 0x020B: "远程会话已经结束。",
-      0x0301: "用户名或密码不正确。", 0x0303: "没有权限连接这台远程桌面。",
+      0x0301: "远程主机拒绝了登录。", 0x0303: "没有权限连接这台远程桌面。",
       0x0202: "远程主机响应超时。", 0x0200: "网关内部错误。",
     };
     const text = byCode[status && status.code] || "连接意外中断。";
@@ -233,7 +117,7 @@
     const w = display.getWidth(), h = display.getHeight();
     if (!w || !h) return;
     let scale = 1;
-    if (auto) scale = 1 / dpr;
+    if (auto) scale = 1 / factor;
     else if (fit) scale = Math.min(window.innerWidth / w, window.innerHeight / h, 1);
     display.scale(scale);
     const host = $("display");
@@ -250,7 +134,7 @@
     clearTimeout(resizeTimer);
     resizeTimer = setTimeout(() => {
       if (client && connected && auto) {
-        client.sendSize(Math.round(window.innerWidth * dpr), Math.round(window.innerHeight * dpr));
+        client.sendSize(Math.round(window.innerWidth * factor), Math.round(window.innerHeight * factor));
       }
       layout();
     }, 250);
@@ -403,7 +287,7 @@
     closeMenus();
     wantClose = true;
     teardown();
-    overlay("已断开", "远程桌面会话已结束。", true);
+    overlay("已断开", "远程桌面会话已结束。如需继续，请回到门户重新打开。", true);
   });
 
   // ---- overlay ------------------------------------------------------------------------
@@ -416,20 +300,8 @@
   }
   function hideOverlay() { $("overlay").classList.add("hidden"); }
 
-  function showSetup() {
-    teardown();
-    hideOverlay();
-    $("session").classList.add("hidden");
-    $("setup").classList.remove("hidden");
-    $("password").focus();
-  }
-
-  $("ov-retry").addEventListener("click", async () => {
-    if (!password) { showSetup(); return; }
-    overlay("正在重新连接…", "", false);
-    if (!(await open())) overlay("未能连接", $("msg").textContent, true);
-  });
-  $("ov-back").addEventListener("click", () => { password = ""; showSetup(); });
+  $("ov-portal").addEventListener("click", () => { location.href = "/"; });
+  $("ov-close").addEventListener("click", () => { window.close(); });
 
   let toastTimer = null;
   function toast(text) {
@@ -446,8 +318,12 @@
 
   // ---- start ----------------------------------------------------------------------------
 
-  loadPrefs();
-  $("connect").addEventListener("click", connect);
-  ["username", "password", "domain"].forEach((id) => $(id).addEventListener("keydown", (e) => { if (e.key === "Enter") connect(); }));
-  ($("username").value ? $("password") : $("username")).focus();
+  if (error) {
+    overlay("无法打开远程桌面", error, true);
+    return;
+  }
+  // The ticket is spent once the tunnel opens; keep it out of the address bar
+  // and the history.
+  history.replaceState(null, "", "/rdp/");
+  startSession(cfg.ticket);
 })();

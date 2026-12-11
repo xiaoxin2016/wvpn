@@ -985,6 +985,7 @@ type adminConfig struct {
 	SSO           store.SSO          `json:"sso"`
 	Headers       []store.HeaderRule `json:"headers"`
 	RDP           []store.RDPTarget  `json:"rdp"`
+	RDPDirect     store.RDPDirect    `json:"rdp_direct"`
 	Policy        store.Policy       `json:"policy"`
 }
 
@@ -1034,6 +1035,7 @@ func viewOf(c store.Config) adminConfig {
 		SSO:           c.SSO,
 		Headers:       c.Headers,
 		RDP:           c.RDP,
+		RDPDirect:     c.RDPDirect,
 		Policy:        c.Policy,
 		SMTP: adminSMTP{
 			Addr:           c.SMTP.Addr,
@@ -1062,6 +1064,7 @@ func merge(in adminConfig, current store.Config) store.Config {
 		SSO:           in.SSO,
 		Headers:       in.Headers,
 		RDP:           in.RDP,
+		RDPDirect:     in.RDPDirect,
 		Policy:        in.Policy,
 		SMTP: store.SMTP{
 			Addr:               in.SMTP.Addr,

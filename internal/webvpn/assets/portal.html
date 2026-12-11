@@ -123,11 +123,12 @@
   </div>
   <div class="hero">
     <h1>访问内部站点</h1>
-    <p>输入地址即可通过网关访问，支持 http 与 https，可带端口。站点在新标签页中打开，门户保持不动。</p>
+    <p>输入地址即可通过网关访问，支持 http 与 https{{if .RDP}}，也可以选 rdp 打开远程桌面{{end}}，可带端口。站点在新标签页中打开，门户保持不动。</p>
     <form class="jump" action="/_wv/go" method="get" id="jump" target="_blank">
       <select id="scheme" aria-label="协议">
         <option value="https">https</option>
         <option value="http">http</option>
+        {{if .RDP}}<option value="rdp">rdp</option>{{end}}
       </select>
       <input id="addr" name="addr" type="text" autocomplete="off" autocapitalize="off"
              spellcheck="false" placeholder="host.example.com[:端口]/path　（按 / 聚焦）">
@@ -153,7 +154,7 @@
     <div class="head"><h2>远程桌面</h2></div>
     <div class="grid">
       {{range .Desktops}}
-      <a class="item desktop" href="{{.Href}}" target="_blank" rel="noopener">
+      <a class="item desktop" href="{{.Href}}" data-rdp="{{.ID}}">
         <span class="avatar rdp" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg></span>
         <span class="meta">
           <span class="t">{{.Name}}</span>
@@ -240,9 +241,21 @@
     });
   }
 
+  const addrHint = $("addr").placeholder;
+  $("scheme").addEventListener("change", function(){
+    $("addr").placeholder = this.value === "rdp" ? "主机名或 IP[:端口]，例如 10.1.2.3 或 jump01.corp.local" : addrHint;
+    $("addr").focus();
+  });
+
   $("jump").addEventListener("submit", function(ev){
     let raw = $("addr").value.trim();
     if (!raw){ ev.preventDefault(); $("addr").focus(); return; }
+    // A remote desktop opens the connect card; only web addresses go to the proxy.
+    if (/^rdp:\/\//i.test(raw) || (!/^[a-z][a-z0-9+.\-]*:\/\//i.test(raw) && $("scheme").value === "rdp")) {
+      ev.preventDefault();
+      if (window.WebRDP) window.WebRDP.open({host: raw.replace(/^rdp:\/\//i, "").replace(/\/+$/, "")});
+      return;
+    }
     const full = /^[a-z][a-z0-9+.\-]*:\/\//i.test(raw) ? raw : $("scheme").value + "://" + raw;
     $("url").value = full;
     $("addr").removeAttribute("name");
@@ -315,5 +328,6 @@
     });
   })();
 </script>
+{{if .RDPScript}}<script src="/rdp/assets/connect.js"></script>{{end}}
 </body>
 </html>

@@ -54,6 +54,8 @@ type Config struct {
 	Headers []HeaderRule `json:"headers"`
 	// RDP lists the remote desktops users may open in the browser.
 	RDP []RDPTarget `json:"rdp"`
+	// RDPDirect governs desktops users reach by typing a host.
+	RDPDirect RDPDirect `json:"rdp_direct"`
 	// Policy holds the runtime knobs an operator tunes without a restart.
 	Policy Policy `json:"policy"`
 }
@@ -383,6 +385,7 @@ func normalizeConfig(c Config) Config {
 	c.SSO.Hosts = cleanPatterns(c.SSO.Hosts)
 	c.Headers = normalizeHeaderRules(c.Headers)
 	c.RDP = normalizeRDPTargets(c.RDP)
+	c.RDPDirect = normalizeRDPDirect(c.RDPDirect)
 
 	if c.Policy.SessionMinutes < 0 {
 		c.Policy.SessionMinutes = 0
@@ -545,6 +548,9 @@ func Validate(c Config) error {
 		return err
 	}
 	if err := validateRDPTargets(c.RDP); err != nil {
+		return err
+	}
+	if err := validateRDPDirect(c.RDPDirect); err != nil {
 		return err
 	}
 	if n := c.Policy.SessionMinutes; n != 0 && (n < MinSessionMinutes || n > MaxSessionMinutes) {

@@ -45,6 +45,87 @@ type RDPTarget struct {
 	Note   string `json:"note,omitempty"`
 }
 
+// RDPDirect governs remote desktops users open by typing a host into the
+// portal's address bar instead of picking one the console lists. Which hosts
+// they may reach is the access policy's business, as for web sites; this says
+// how those connections are made.
+type RDPDirect struct {
+	// Off stops users from typing a host: only listed desktops can be opened.
+	Off        bool   `json:"off"`
+	Security   string `json:"security"`
+	IgnoreCert bool   `json:"ignore_cert"`
+	Clipboard  string `json:"clipboard"`
+	Layout     string `json:"layout"`
+}
+
+// Target is the settings a typed host gets.
+func (d RDPDirect) Target(host string, port int) RDPTarget {
+	return RDPTarget{Name: host, Host: host, Port: port, Users: []string{"*"},
+		Security: d.Security, IgnoreCert: d.IgnoreCert, Clipboard: d.Clipboard, Layout: d.Layout}
+}
+
+func normalizeRDPDirect(d RDPDirect) RDPDirect {
+	d.Security = strings.ToLower(strings.TrimSpace(d.Security))
+	if d.Security == "" {
+		d.Security = RDPSecurityAny
+	}
+	d.Clipboard = strings.ToLower(strings.TrimSpace(d.Clipboard))
+	if d.Clipboard == "" {
+		d.Clipboard = RDPClipboardBoth
+	}
+	d.Layout = strings.ToLower(strings.TrimSpace(d.Layout))
+	if d.Layout == "" {
+		d.Layout = DefaultRDPLayout
+	}
+	return d
+}
+
+func validateRDPDirect(d RDPDirect) error {
+	switch d.Security {
+	case RDPSecurityAny, RDPSecurityNLA, RDPSecurityTLS, RDPSecurityRDP:
+	default:
+		return fmt.Errorf("直连主机：未知的安全模式 %q", d.Security)
+	}
+	switch d.Clipboard {
+	case RDPClipboardBoth, RDPClipboardIn, RDPClipboardOut, RDPClipboardNone:
+	default:
+		return fmt.Errorf("直连主机：未知的剪贴板设置 %q", d.Clipboard)
+	}
+	if !ValidRDPLayout(d.Layout) {
+		return fmt.Errorf("直连主机：未知的键盘布局 %q", d.Layout)
+	}
+	return nil
+}
+
+// ParseRDPAddress reads what a user typed as a remote desktop's address:
+// "host" or "host:port", a bracketed IPv6 address allowed.
+func ParseRDPAddress(in string) (host string, port int, err error) {
+	in = strings.TrimSpace(strings.TrimPrefix(strings.ToLower(strings.TrimSpace(in)), "rdp://"))
+	in = strings.TrimSuffix(in, "/")
+	host = in
+	if h, p, e := net.SplitHostPort(in); e == nil {
+		host = h
+		if _, e := fmt.Sscan(p, &port); e != nil || port < 1 || port > 65535 {
+			return "", 0, fmt.Errorf("端口 %q 不合法", p)
+		}
+	}
+	host = strings.Trim(host, "[]")
+	if err := validateRDPHost(host); err != nil {
+		return "", 0, err
+	}
+	if port == DefaultRDPPort {
+		port = 0
+	}
+	return host, port, nil
+}
+
+// RDPDirectSettings returns how typed hosts are connected to.
+func (s *Store) RDPDirectSettings() RDPDirect {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.cfg.RDPDirect
+}
+
 const (
 	RDPSecurityAny = "any"
 	RDPSecurityNLA = "nla"

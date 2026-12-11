@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow">
-<title>{{.Desktop.Name}} · 远程桌面</title>
+<title>{{.Name}} · 远程桌面</title>
 <style>
   :root{
     color-scheme: light dark;
@@ -33,36 +33,6 @@
     -webkit-font-smoothing:antialiased;
   }
   .hidden{display:none !important}
-
-  /* ---- connect form ---- */
-  #setup{min-height:100%; display:grid; place-items:center; padding:24px 16px}
-  .card{width:100%; max-width:520px; background:var(--card); border:1px solid var(--border);
-        border-radius:var(--radius); box-shadow:var(--shadow); padding:26px 26px 22px}
-  h1{margin:0 0 4px; font-size:19px; font-weight:650}
-  .sub{margin:0 0 18px; color:var(--muted); font-size:13px}
-  .grid{display:grid; grid-template-columns:1fr 1fr; gap:12px 14px}
-  .grid .wide{grid-column:1 / -1}
-  label.f{display:block; font-size:12.5px; font-weight:560; color:var(--muted); margin:0 0 5px}
-  input[type=text], input[type=password], select{
-    width:100%; border:1px solid var(--border); border-radius:9px; background:var(--card); color:var(--fg);
-    font:inherit; padding:8px 10px; outline:0;
-  }
-  input:focus, select:focus{border-color:var(--accent); box-shadow:0 0 0 3px var(--accent-soft)}
-  fieldset{border:1px solid var(--line); border-radius:10px; margin:16px 0 0; padding:12px 14px 14px}
-  legend{font-size:12.5px; font-weight:600; color:var(--muted); padding:0 6px}
-  .checks{display:grid; grid-template-columns:1fr 1fr; gap:6px 14px; margin-top:4px}
-  .checks label{display:flex; align-items:center; gap:7px; font-size:13px; cursor:pointer}
-  details{margin-top:10px}
-  summary{cursor:pointer; color:var(--accent); font-size:13px}
-  .policy{margin:14px 0 0; padding:9px 12px; border-radius:9px; background:var(--accent-soft); font-size:12.5px; color:var(--muted)}
-  .policy b{color:var(--fg); font-weight:560}
-  button.primary{width:100%; margin-top:18px; padding:10px 14px; border:0; border-radius:10px;
-    background:var(--accent); color:var(--accent-fg); font:inherit; font-weight:600; cursor:pointer}
-  button.primary[disabled]{opacity:.55; cursor:not-allowed}
-  .msg{margin:10px 0 0; min-height:19px; font-size:13px; color:var(--muted)}
-  .msg.err{color:var(--danger)}
-  .back{display:inline-block; margin-top:4px; color:var(--muted); font-size:12.5px; text-decoration:none}
-  @media (max-width:520px){ .grid, .checks{grid-template-columns:1fr} }
 
   /* ---- session ---- */
   #session{position:fixed; inset:0; background:#000; overflow:hidden}
@@ -101,105 +71,12 @@
          padding:8px 14px; border-radius:9px; font-size:13px; box-shadow:0 6px 18px rgba(0,0,0,.35)}
 </style>
 </head>
-<body data-config="{{.Config}}">
+<body data-config="{{.Config}}" data-error="{{.Error}}">
 
-<section id="setup">
-  <main class="card">
-    <h1>{{.Desktop.Name}}</h1>
-    <p class="sub">{{if .Desktop.Note}}{{.Desktop.Note}} · {{end}}以 {{.Email}} 的身份连接远程桌面</p>
-
-    <div class="grid">
-      <div>
-        <label class="f" for="username">用户名</label>
-        <input type="text" id="username" autocomplete="username" autocapitalize="off" spellcheck="false">
-      </div>
-      <div>
-        <label class="f" for="password">密码</label>
-        <input type="password" id="password" autocomplete="current-password">
-      </div>
-      <div class="wide">
-        <label class="f" for="domain">域（可选）</label>
-        <input type="text" id="domain" autocapitalize="off" spellcheck="false" placeholder="例如 CORP">
-      </div>
-    </div>
-
-    <fieldset>
-      <legend>显示</legend>
-      <div class="grid">
-        <div>
-          <label class="f" for="resolution">分辨率</label>
-          <select id="resolution">
-            <option value="auto">自适应窗口</option>
-            <option value="1280x720">1280 × 720</option>
-            <option value="1366x768">1366 × 768</option>
-            <option value="1600x900">1600 × 900</option>
-            <option value="1920x1080">1920 × 1080</option>
-            <option value="2560x1440">2560 × 1440</option>
-          </select>
-        </div>
-        <div>
-          <label class="f" for="preset">画质</label>
-          <select id="preset">
-            <option value="fast">流畅（低带宽）</option>
-            <option value="balanced">均衡</option>
-            <option value="quality">高质量</option>
-            <option value="custom">自定义</option>
-          </select>
-        </div>
-        <div>
-          <label class="f" for="depth">颜色</label>
-          <select id="depth">
-            <option value="16">16 位（省带宽）</option>
-            <option value="24">24 位</option>
-            <option value="32">32 位（真彩色）</option>
-          </select>
-        </div>
-        <div>
-          <label class="f" for="scale">远端缩放</label>
-          <select id="scale">
-            <option value="100">100%</option>
-            <option value="125">125%</option>
-            <option value="150">150%</option>
-            <option value="200">200%</option>
-          </select>
-        </div>
-      </div>
-      <details id="advanced">
-        <summary>更多显示选项</summary>
-        <div class="checks">
-          <label><input type="checkbox" id="hidpi"> 按屏幕像素密度（更清晰）</label>
-          <label><input type="checkbox" id="font_smoothing"> 字体平滑 (ClearType)</label>
-          <label><input type="checkbox" id="wallpaper"> 显示桌面壁纸</label>
-          <label><input type="checkbox" id="theming"> 窗口主题</label>
-          <label><input type="checkbox" id="desktop_composition"> 桌面合成（透明效果）</label>
-          <label><input type="checkbox" id="full_window_drag"> 拖动时显示窗口内容</label>
-          <label><input type="checkbox" id="menu_animations"> 菜单动画</label>
-          <label><input type="checkbox" id="lossless"> 无损画质（更耗带宽）</label>
-          <label><input type="checkbox" id="audio"> 播放远端声音</label>
-        </div>
-      </details>
-    </fieldset>
-
-    <fieldset>
-      <legend>键盘</legend>
-      <label class="f" for="layout">远端键盘布局</label>
-      <select id="layout">
-        {{range .Layouts}}<option value="{{.ID}}">{{.Name}}</option>{{end}}
-      </select>
-    </fieldset>
-
-    <p class="policy" id="policy"></p>
-
-    <button class="primary" id="connect">连接</button>
-    <p class="msg" id="msg" role="status" aria-live="polite"></p>
-    <a class="back" href="/">← 返回门户</a>
-  </main>
-</section>
-
-<section id="session" class="hidden">
+<section id="session">
   <div id="display" tabindex="0"></div>
   <div id="bar">
-    <span class="title" id="bar-title">{{.Desktop.Name}}</span>
+    <span class="title" id="bar-title">{{.Name}}</span>
     <span class="sep"></span>
     <button id="btn-keys" type="button">组合键 ▾</button>
     <button id="btn-clip" type="button">剪贴板</button>
@@ -233,13 +110,13 @@
   </div>
 </div>
 
-<div id="overlay" class="hidden">
+<div id="overlay">
   <div class="box">
     <strong id="ov-title"></strong>
     <p id="ov-text"></p>
     <div class="acts" id="ov-acts">
-      <button id="ov-retry" type="button">重新连接</button>
-      <button id="ov-back" type="button" class="ghost">返回设置</button>
+      <button id="ov-portal" type="button">回到门户</button>
+      <button id="ov-close" type="button" class="ghost">关闭此页</button>
     </div>
   </div>
 </div>

@@ -124,6 +124,8 @@ func (d *Daemon) Status() map[string]any {
 		switch {
 		case !d.started:
 			st["state"] = "idle"
+		case d.lastErr == "":
+			st["state"] = "starting"
 		default:
 			st["state"] = "failing"
 		}

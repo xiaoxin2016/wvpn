@@ -291,16 +291,35 @@ func run(c config, logger *log.Logger) error {
 			CheckTarget: func(_ context.Context, host string) error {
 				return guard.CheckHostLists(host)
 			},
+			// A typed host is held to what a typed web address is: the
+			// console's site policy, the command-line lists, and the
+			// internal-address guard on every address the name resolves to.
+			CheckDirect: func(ctx context.Context, host string) error {
+				check, err := guard.CheckTarget(host, false)
+				if err != nil {
+					return err
+				}
+				addrs, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+				if err != nil {
+					return err
+				}
+				for _, a := range addrs {
+					if err := guard.CheckDialAddr(a.Unmap(), check); err != nil {
+						return err
+					}
+				}
+				return nil
+			},
 			ClientIP: manager.ClientIP,
 			Logger:   logger,
 		})
 		desktops.Routes(mux, func(h http.Handler) http.Handler { return manager.GatewayOnly(manager.Require(h)) })
-		gateway.SetDesktops(func(email string) []webvpn.Desktop {
+		gateway.SetDesktops(func(email string) ([]webvpn.Desktop, bool) {
 			var out []webvpn.Desktop
 			for _, d := range desktops.Desktops(email) {
 				out = append(out, webvpn.Desktop{ID: d.ID, Name: d.Name, Note: d.Note})
 			}
-			return out
+			return out, desktops.DirectEnabled()
 		})
 		if len(cfg.Get().RDP) > 0 {
 			go func() {

@@ -74,6 +74,7 @@ type Desktop struct {
 }
 
 type portalDesktop struct {
+	ID   string
 	Name string
 	Note string
 	Href string
@@ -81,7 +82,11 @@ type portalDesktop struct {
 }
 
 type portalData struct {
-	Desktops   []portalDesktop
+	Desktops []portalDesktop
+	// RDP is whether the address bar may open a remote desktop by host, and
+	// RDPScript whether the connect card is loaded at all.
+	RDP        bool
+	RDPScript  bool
 	Name       string
 	Email      string
 	Admin      bool
@@ -102,11 +107,14 @@ func (h *Handler) servePortal(w http.ResponseWriter, r *http.Request) {
 		data.Email, data.Admin, data.SignedIn = h.opts.Identity.User(r)
 	}
 	if h.desktops != nil && data.SignedIn {
-		for _, d := range h.desktops(data.Email) {
+		list, direct := h.desktops(data.Email)
+		for _, d := range list {
 			data.Desktops = append(data.Desktops, portalDesktop{
-				Name: d.Name, Note: d.Note, Href: "/rdp/?t=" + url.QueryEscape(d.ID), Icon: firstRune(d.Name),
+				ID: d.ID, Name: d.Name, Note: d.Note, Href: "#rdp=" + url.QueryEscape(d.ID), Icon: firstRune(d.Name),
 			})
 		}
+		data.RDP = direct
+		data.RDPScript = direct || len(list) > 0
 	}
 	for _, c := range h.opts.Portal.categories() {
 		pc := portalCategory{Name: c.Name}
@@ -158,8 +166,9 @@ func (h *Handler) SetIdentity(id Identity, sessionCookie string) {
 	h.opts.SessionCookie = sessionCookie
 }
 
-// SetDesktops supplies the remote desktops an account may open, for the portal.
-func (h *Handler) SetDesktops(fn func(email string) []Desktop) { h.desktops = fn }
+// SetDesktops supplies the remote desktops an account may open, for the
+// portal, and whether it may also open one by typing a host.
+func (h *Handler) SetDesktops(fn func(email string) (list []Desktop, direct bool)) { h.desktops = fn }
 
 // SetClientIP names where a request's browser is, for the targets the operator
 // chooses to tell.
