@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -150,6 +151,12 @@ func (d *Daemon) Close() {
 // supervise keeps guacd running until Close.
 func (d *Daemon) supervise() {
 	defer close(d.done)
+	// On Linux guacd is told to stop when its parent dies — and the parent
+	// the kernel watches is the thread that started it, not the process. The
+	// Go runtime may retire threads; this goroutine keeps its own for as long
+	// as it supervises, so guacd is stopped by the gateway's death and
+	// nothing else.
+	runtime.LockOSThread()
 	bin, err := FindGuacd(d.bin)
 	if err != nil {
 		d.fail(err)

@@ -573,7 +573,7 @@ func dataKey(c config, logger *log.Logger) ([]byte, error) {
 	if err := f.Close(); err != nil {
 		return nil, err
 	}
-	logger.Printf("created the data key %s; back it up apart from the passkey file — without it the passkeys cannot be read", path)
+	logger.Printf("created the data key %s; back it up apart from the data it seals — without it the passkeys, the SMTP password and the TLS key cannot be read", path)
 	return key, nil
 }
 

@@ -13,7 +13,15 @@ internal/webvpn/rewrite.go  HTML / CSS 改写（基于 x/net/html tokenizer，�
 internal/webvpn/proxy.go    ReverseProxy 装配、请求/响应改写、Cookie 重定域
 internal/webvpn/guard.go    目标策略：启动参数硬边界 + 后台站点清单 + 反 DNS 重绑定
 internal/webvpn/tls.go      自定义 TLS 拨号：证书验证失败转为询问，确认后按指纹固定信任；可限定 ALPN（WebSocket 握手只用 HTTP/1.1）
-internal/auth/passkeys.go   Passkey 存储（独立文件、随机用户句柄、备注、签名计数）
+internal/auth/passkeys.go   Passkey 存储（独立文件、随机用户句柄、备注、签名计数，整个文件加密）
+internal/secret/secret.go   AES-256-GCM 静态加密：整段数据与单个配置字段（绑定字段名）
+internal/rdp/guacd.go       guacd 子进程：查找、回环随机端口、就绪探测、日志并入、退避重启、随网关退出
+internal/rdp/protocol.go    Guacamole 协议指令的编码与流式解析（长度按 Unicode 字符计）
+internal/rdp/tunnel.go      与 guacd 握手（参数由网关决定）与双向转发过滤（剪贴板方向、丢弃文件与管道）
+internal/rdp/handler.go     远程桌面接口：连接卡片数据、凭据票据、会话页、WebSocket 隧道、权限复查与审计
+internal/rdp/assets/        会话页、门户连接卡片（connect.js）、guacamole-common-js（由 scripts/ 从 Apache 签名源码构建）
+internal/store/rdp.go       预置桌面与直连设置的存储、校验，地址解析
+scripts/vendor-guacamole-common-js.sh  从 Apache Guacamole 签名源码包构建 guacamole-common.js
 internal/auth/passkey_auth.go  Passkey 注册与登录（go-webauthn）、仅 Passkey 规则、magic word 退回邮箱验证码、每次增删绑定单个操作的邮件验证码
 internal/webvpn/restore.go  请求参数中的网关地址还原为真实地址（SSO 回跳）
 internal/webvpn/pages.go    每个浏览器的访问轨迹，用于判定裸网关地址代表哪个站点
@@ -70,7 +78,11 @@ SMTP 传输组合（25 端口无认证、明文认证默认拒绝且提示开关
 Passkey（软件认证器跑完整注册与登录、伪造签名/重放挑战/他站源/计数器倒退/移出名单一律拒绝、仅 Passkey 规则与 magic word、每个验证码只对应一次增删且绑定具体操作、路径模式不提供）、端到端代理（含 gzip、跳转、
 Cookie 重定域、Referer/Origin 翻译、会话 Cookie 剥离、站点清单拦截）、
 登录全流程（含错误码、单次使用、限流、越权与跨站 POST 拒绝）、
-登录页不泄露产品名与默认域、配置持久化与校验。
+登录页不泄露产品名与默认域、配置持久化与校验、
+静态数据加密（Passkey 文件与 SMTP 密码 / TLS 私钥落盘为密文、明文文件就地加密、换密钥 / 改字节 / 两字段互换一律拒绝加载）、
+远程桌面（假 guacd 跑完整握手与转发：凭据只进握手、磁盘映射等一律关闭、四种剪贴板方向在两个方向上的过滤、
+浏览器的文件与管道指令被丢弃、Guacamole 协议的字符计长与截断/畸形输入、票据绑定账号且只能用一次、Origin 校验、
+密码不进日志、退出登录与失去权限即断开、直连受访问策略与后台开关约束）。
 
 ## 设计参考
 
