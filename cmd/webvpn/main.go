@@ -67,6 +67,7 @@ type config struct {
 	dataKeyPath   string
 	guacdBin      string
 	guacdAddr     string
+	guacdDir      string
 	magicFile     string
 	defaultDomain string
 	allowUsers    string
@@ -120,9 +121,11 @@ func main() {
 	flag.StringVar(&c.dataKeyPath, "data-key", "",
 		"file holding the key that seals the passkey file and the configuration's SMTP password and TLS key (default: webvpn-data.key beside -config, created on first run); the "+dataKeyEnv+" environment variable, base64, takes precedence")
 	flag.StringVar(&c.guacdBin, "guacd", "",
-		"guacd executable for remote desktops, started and supervised by the gateway on a loopback port (default: guacd from $PATH or /usr/sbin)")
+		"guacd executable for remote desktops, started and supervised by the gateway on a loopback port (default: the embedded guacd in linux/amd64 releases, else guacd from $PATH or /usr/sbin)")
 	flag.StringVar(&c.guacdAddr, "guacd-addr", "",
 		"host:port of a guacd the operator runs instead; the gateway then starts none")
+	flag.StringVar(&c.guacdDir, "guacd-dir", "",
+		"where the embedded guacd is unpacked and run from (default: a guacd directory beside -config); must not be on a noexec mount")
 	flag.StringVar(&c.magicFile, "magic-file", "",
 		"file holding the word that reopens e-mail sign-in for an account with a passkey (default: magic.txt next to the executable)")
 	flag.StringVar(&c.defaultDomain, "default-domain", "", "initial default e-mail domain, e.g. test.com")
@@ -155,6 +158,11 @@ func main() {
 
 	if *showVersion {
 		fmt.Printf("webvpn %s (commit %s, built %s, %s)\n", version, commit, buildDate, runtime.Version())
+		if rdp.EmbeddedGuacd() {
+			fmt.Println("remote desktops: guacd embedded")
+		} else {
+			fmt.Println("remote desktops: guacd from the system (-guacd), none embedded")
+		}
 		return
 	}
 
@@ -289,7 +297,7 @@ func run(c config, logger *log.Logger) error {
 
 		// Remote desktops. guacd is a child of this process, on loopback,
 		// started once a desktop is configured or first opened.
-		daemon := rdp.NewDaemon(rdp.DaemonOptions{Bin: c.guacdBin, Addr: c.guacdAddr, Logger: logger})
+		daemon := rdp.NewDaemon(rdp.DaemonOptions{Bin: c.guacdBin, Addr: c.guacdAddr, BundleDir: guacdDir(c), Logger: logger})
 		defer daemon.Close()
 		desktops := rdp.New(rdp.Options{
 			Store:    cfg,
@@ -501,6 +509,19 @@ func seedGateway(cfg *store.Store, c config, logger *log.Logger) error {
 	}
 	logger.Printf("URL settings seeded from the command line (mode=%s)", current.Gateway.Mode())
 	return nil
+}
+
+// guacdDir is where the embedded guacd is unpacked: beside the configuration,
+// in the directory the gateway already owns, unless told otherwise.
+func guacdDir(c config) string {
+	if c.guacdDir != "" {
+		return c.guacdDir
+	}
+	dir, err := filepath.Abs(filepath.Dir(c.configPath))
+	if err != nil {
+		dir = filepath.Dir(c.configPath)
+	}
+	return filepath.Join(dir, "guacd")
 }
 
 // passkeyPath keeps the passkeys beside the configuration unless told

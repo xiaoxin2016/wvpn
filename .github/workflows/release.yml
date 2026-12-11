@@ -64,10 +64,19 @@ jobs:
           go-version: ${{ env.GO_VERSION }}
           check-latest: true
 
+      # guacd, with its RDP support and every library it needs beyond glibc,
+      # built in an AlmaLinux 8 container (glibc 2.28) and embedded in the
+      # linux/amd64 binary, which then needs nothing installed to offer remote
+      # desktops. See scripts/build-guacd-bundle.sh.
+      - name: build the embedded guacd
+        run: scripts/build-guacd-bundle.sh
+
       - name: vet and test
         run: |
           go vet ./...
+          go vet -tags guacd_bundle ./...
           go test ./...
+          go test -tags guacd_bundle ./internal/rdp/
 
       - name: build
         env:
@@ -89,9 +98,19 @@ jobs:
             arch="${target#*/}"
             name="webvpn"
             [ "$os" = "windows" ] && name="webvpn.exe"
+            tags=""
+            extra=""
+            if [ "$target" = "linux/amd64" ]; then
+              tags="guacd_bundle"
+              # The embedded guacd's licences and build record travel with it.
+              mkdir -p dist/third-party
+              tar -xzf internal/rdp/bundle/guacd-linux-amd64.tar.gz -C dist/third-party guacd/licenses guacd/BUILDINFO
+              extra="third-party"
+            fi
 
-            echo "building $os/$arch"
+            echo "building $os/$arch${tags:+ (with $tags)}"
             GOOS="$os" GOARCH="$arch" go build \
+              -tags "$tags" \
               -trimpath \
               -ldflags "-s -w -X main.version=${version} -X main.commit=${commit} -X main.buildDate=${date}" \
               -o "dist/$name" ./cmd/webvpn
@@ -100,7 +119,7 @@ jobs:
             if [ "$os" = "windows" ]; then
               (cd dist && zip -q "${base}.zip" "$name" && rm "$name")
             else
-              (cd dist && tar -czf "${base}.tar.gz" "$name" && rm "$name")
+              (cd dist && tar -czf "${base}.tar.gz" "$name" $extra && rm -r "$name" $extra)
             fi
           done
 

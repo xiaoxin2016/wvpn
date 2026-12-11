@@ -9,7 +9,7 @@
           登录态          URL 编解码 + HTML/CSS 改写 + 运行期 JS 补丁
 ```
 
-单个静态二进制，配置存一个 JSON 文件（远程桌面另需在服务器上安装 guacd，由网关自己拉起）；登录策略、访问策略、书签、SMTP、网关地址
+单个静态二进制，配置存一个 JSON 文件（linux_amd64 版内置远程桌面用的 guacd，`./webvpn` 即可运行，无需另装）；登录策略、访问策略、书签、SMTP、网关地址
 与证书都在管理后台里改，**立即生效、无需重启**。
 
 - 邮箱验证码登录，可配默认域；首次启动打印一次性初始化链接，在浏览器里建第一个管理员。
@@ -20,7 +20,7 @@
 - 会话默认 1 小时未使用即失效，页面自动续期；来源 IP 是否透传给目标站点可在后台开关。
 - 按站点附加请求头（如访问 `test.corp.com` 时加 `test-env: dev`），在后台配置，即时生效。
 - Passkey 登录（子域名模式）：每台设备一个、可加备注，每次增删都需一个绑定该操作的邮件验证码；配置后只能用 Passkey 登录，必要时由运维掌握的 magic word 退回邮箱验证码。
-- 远程桌面（WebRDP）：门户地址栏选 `rdp` 直连，或使用管理员预置的桌面；基于 guacd / FreeRDP，guacd 由网关自己拉起和管理。可调显示效果与键盘布局，纯文本剪贴板按桌面限定方向，提供 Ctrl+Alt+Del 等组合键与全屏键盘锁定。
+- 远程桌面（WebRDP）：门户地址栏选 `rdp` 直连，或使用管理员预置的桌面；基于 guacd / FreeRDP，linux_amd64 版内置编译好的 guacd，由网关自己拉起，随网关退出。可调显示效果与键盘布局，纯文本剪贴板按桌面限定方向，提供 Ctrl+Alt+Del 等组合键与全屏键盘锁定。
 - Passkey 文件、SMTP 密码与 TLS 私钥以 AES-256-GCM 加密落盘。
 
 ## 部署
@@ -33,7 +33,7 @@
 从 [Releases](https://github.com/xiaoxin2016/wvpn/releases) 下载对应平台的压缩包（附 `SHA256SUMS`），或自行构建：
 
 ```bash
-go build -o webvpn ./cmd/webvpn
+go build -o webvpn ./cmd/webvpn        # 不含内置 guacd；带上它的构建见 docs/internals.md「构建与发布」
 ```
 
 ### 2. 起进程
@@ -115,7 +115,7 @@ WebSocket 需要 `proxy_http_version` 到 `proxy_read_timeout` 这四行，细�
 
 | | |
 | --- | --- |
-| [部署手册](docs/deployment.md) | 生产部署全流程：安装、guacd、数据密钥、systemd、nginx、升级、备份、排查 |
+| [部署手册](docs/deployment.md) | 生产部署全流程：安装、内置 guacd、数据密钥、systemd、nginx、升级、备份、排查 |
 | [配置](docs/configuration.md) | 命令行参数、初始化、邮件发送、访问策略、附加请求头、登录与权限、Passkey、静态数据加密、远程桌面 |
 | [URL 模式](docs/url-modes.md) | 路径 / 加密路径 / 子域名三种形态，泛域名与前置代理 |
 | [站点兼容性](docs/compatibility.md) | Cookie 与单点登录、不带 Cookie 的接口请求、回跳地址还原、运行期改写、WebSocket、自签名证书 |

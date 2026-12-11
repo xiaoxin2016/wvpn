@@ -2,13 +2,13 @@
 
 [← 回到 README](../README.md)
 
-本手册适用于 **v0.13.0** 及之后的版本，描述一套生产部署：一台 Linux 服务器，前置 nginx 终止 TLS，
+本手册适用于 **v0.14.0** 及之后的版本（v0.14.0 起 linux_amd64 版内置 guacd），描述一套生产部署：一台 Linux 服务器，前置 nginx 终止 TLS，
 网关以子域名模式运行，同时提供网页代理、Passkey 登录和 WebRDP 远程桌面。
 
 - [1. 架构](#1-架构)
 - [2. 准备](#2-准备)
 - [3. 安装网关](#3-安装网关)
-- [4. 安装 guacd（远程桌面）](#4-安装-guacd远程桌面)
+- [4. 远程桌面的 guacd](#4-远程桌面的-guacd)
 - [5. 数据密钥与 magic word](#5-数据密钥与-magic-word)
 - [6. systemd 服务](#6-systemd-服务)
 - [7. nginx](#7-nginx)
@@ -31,7 +31,7 @@
 | 组件 | 说明 |
 | --- | --- |
 | `webvpn` | 单个静态二进制。登录、门户、管理后台、网页代理、远程桌面网关都在里面 |
-| `guacd` | Apache Guacamole 的代理守护进程，RDP 部分基于 FreeRDP。**由 webvpn 拉起和管理**：只监听 127.0.0.1 上一个每次随机选的端口，崩溃后自动重启，webvpn 退出时一并结束。不需要 Docker，也不需要为它单独配 systemd 服务。不用远程桌面时可以不装 |
+| `guacd` | Apache Guacamole 的代理守护进程，RDP 部分基于 FreeRDP。**linux_amd64 版的 webvpn 内置了编译好的 guacd**，用到时解压到配置目录旁并自己拉起：只监听 127.0.0.1 上一个每次随机选的端口，崩溃后自动重启，webvpn 退出时一并结束。不需要另外安装，不需要 Docker，也不需要为它单独配 systemd 服务 |
 | nginx | 终止 TLS、80→443 跳转，转发到 webvpn（含 WebSocket） |
 
 网关运行时读写的文件：
@@ -45,8 +45,13 @@
 
 ## 2. 准备
 
-**服务器**：Linux x86_64 或 arm64。webvpn 本身也能在 Windows / macOS 上运行，但 guacd 只能装在 Linux 上；
-在其他系统上要用远程桌面，只能用 `-guacd-addr` 连接另一台 Linux 上的 guacd（见 [§4.4](#44-使用外部-guacd)）。
+**服务器**：Linux x86_64，glibc ≥ 2.28（麒麟 V10、统信 UOS、RHEL / AlmaLinux / Rocky 8 及以上、openEuler、
+Debian 10 及以上、Ubuntu 20.04 及以上都满足）。这个平台的发行包内置 guacd，**除 webvpn 本身外不需要安装任何东西**。
+远程桌面已在 AlmaLinux 8.10、Debian 10、openEuler 22.03（均为未装任何 guacd / FreeRDP 的干净环境）和 Ubuntu 24.04
+上实测；麒麟 V10、UOS 未实测，它们的 glibc 同为 2.28。
+
+其他平台（Linux arm64、Windows、macOS）的发行包不带 guacd：网页代理照常可用，远程桌面需要在 Linux 上自行
+安装 guacd（见 [§4.3](#43-其他平台自备-guacd)）。
 
 **网络**：
 
@@ -77,7 +82,7 @@ sudo install -d -o webvpn -g webvpn -m 0700 /var/lib/webvpn
 sudo install -d -o root   -g webvpn -m 0750 /etc/webvpn
 
 # 下载并校验（以 linux_amd64 为例；arm64 换成 linux_arm64）
-V=v0.13.0
+V=v0.14.0
 cd /tmp
 curl -fLO https://github.com/xiaoxin2016/wvpn/releases/download/$V/webvpn_${V}_linux_amd64.tar.gz
 curl -fLO https://github.com/xiaoxin2016/wvpn/releases/download/$V/SHA256SUMS
@@ -87,13 +92,58 @@ sudo chmod 0755 /opt/webvpn/webvpn
 /opt/webvpn/webvpn -version                       # 确认能运行，打印版本
 ```
 
-压缩包里只有一个 `webvpn` 可执行文件。
+压缩包里是 `webvpn` 可执行文件；linux_amd64 版另有 `third-party/guacd/`，是内置 guacd 及其依赖库的
+许可证与构建信息（`BUILDINFO`），运行时不需要。`-version` 的最后一行是 `remote desktops: guacd embedded`。
 
-## 4. 安装 guacd（远程桌面）
+## 4. 远程桌面的 guacd
 
-不用远程桌面可以跳过本节。网关找不到 guacd 时照常运行，管理后台「远程桌面」一节会显示 guacd 不可用。
+### 4.1 内置 guacd（linux_amd64）
 
-已验证的版本：
+不需要任何操作。网关需要 guacd 时（已配置预置桌面则在启动时，否则在管理员查看控制台或第一个用户连接时），
+把内置的 guacd 解压到 **`-config` 所在目录下的 `guacd/`**（本手册即 `/var/lib/webvpn/guacd/`，约 14 MB），
+从那里启动它。日志里会出现：
+
+```
+rdp: using the embedded guacd (guacamole-server 1.6.0; FreeRDP 2.11.7 from freerdp-2.11.7-16.el8_10 (86 patches); AlmaLinux release 8.10 …), unpacked in /var/lib/webvpn/guacd/guacd-539ab63510d25007
+rdp: started /var/lib/webvpn/guacd/guacd-539ab63510d25007/sbin/guacd (pid 30220) on 127.0.0.1:45411
+guacd: guacd[30220]: INFO:	Guacamole proxy daemon (guacd) version 1.6.0 started
+```
+
+- **解压目录**：目录 0700、文件只读，属主为运行网关的账号。每次启动都按随二进制内置的清单逐个校验文件的
+  SHA-256，有改动、缺失或多出的文件就整体重新解压；升级后旧版本的目录自动删除。目录不能是其他用户可写的。
+- **noexec**：解压目录所在的文件系统不能以 `noexec` 挂载（否则日志会提示 `permission denied … may be mounted
+  noexec`）。`/var/lib` 一般没有这个限制；若有，用 `-guacd-dir` 换到可执行的目录，例如 `-guacd-dir /opt/webvpn/guacd`
+  （需属于服务账号且权限 0700）。
+- **随网关启停**：guacd 和它为每个远程桌面会话派生的进程都随网关结束——正常停止（SIGTERM / SIGINT）时由网关
+  结束；网关被 `kill -9` 或崩溃时由内核结束（`PR_SET_PDEATHSIG`）。下次启动前网关还会清理上次残留的、
+  从同一目录启动的 guacd。
+- **与系统 guacd 无关**：内置 guacd 带着自己的 FreeRDP 与依赖库，只使用系统的 glibc，不读系统的 FreeRDP、
+  OpenSSL 等库；服务器上即使装了另一个版本的 guacd / FreeRDP 也互不影响。发行版自带的 `guacd` 服务
+  （监听 4822）用不到，建议 `sudo systemctl disable --now guacd`（若装过）。
+- 网关给 guacd 的环境变量只有 `PATH`、`LANG`、`TZ` 与库路径；数据密钥等其他环境变量不会传给它。
+
+内置 guacd 的来源（构建脚本 `scripts/build-guacd-bundle.sh`，在发版流水线里每次重新构建）：
+
+| 组件 | 来源 |
+| --- | --- |
+| guacamole-server 1.6.0 | Apache 官方源码，校验 SHA-256；只编译 RDP 支持。加了一个补丁：每个会话进程在 guacd 结束时随之结束 |
+| FreeRDP 2.11.7 | AlmaLinux 8 的源码包 `freerdp-2.11.7-16.el8_10`，带上 RHEL 的全部 86 个补丁（含安全修复）重新编译；不编译 X11、音频、打印、智能卡、磁盘/串口/USB 重定向等用不到的部分 |
+| 依赖库（OpenSSL 1.1.1k、cairo、libjpeg-turbo、libpng、libwebp 等） | AlmaLinux 8.10 软件源的二进制包 |
+
+具体版本见发行包里的 `third-party/guacd/BUILDINFO`。guacd 1.6 默认走 RDP 的 GFX 图形管道，色深固定 32 位，
+连接卡片上的「颜色」选项基本不起作用。
+
+### 4.2 指定 guacd
+
+依次查找：`-guacd-addr`（外部 guacd，网关不启动任何进程）→ `-guacd` 指定的可执行文件 → 内置 guacd →
+`$PATH` 中的 `guacd` → `/usr/sbin/guacd`、`/usr/local/sbin/guacd`、`/opt/guacamole/sbin/guacd`。
+
+即在 linux_amd64 上，只有显式给出 `-guacd` 或 `-guacd-addr` 时才不用内置 guacd。
+
+### 4.3 其他平台：自备 guacd
+
+不是 linux_amd64 时，自行安装 guacd（只需要 guacd 与 RDP 插件，不需要 Tomcat、guacamole Web 应用或数据库），
+网关同样会自己拉起它。已验证的版本：
 
 | guacd | 来源 | FreeRDP | 结果 |
 | --- | --- | --- | --- |
@@ -101,25 +151,15 @@ sudo chmod 0755 /opt/webvpn/webvpn
 | 1.6.0 | Apache 官方源码编译 | 2.11.5 | 通过 |
 | 1.6.0 | Apache 官方源码编译 | 3.32 | **编译失败**，且其 configure 输出注明 FreeRDP 3.x 支持仍是实验性的、建议使用 2.x |
 
-### 4.1 Ubuntu / Debian 软件源
+Ubuntu / Debian：
 
 ```bash
 sudo apt install guacd libguac-client-rdp0
-guacd -v                                          # 打印版本
+sudo systemctl disable --now guacd                # 停掉自带的服务（监听 4822），网关会自己拉起 guacd
 ```
 
-安装包带有一个系统服务 `guacd`（监听 4822）。网关会自己拉起 guacd，**把系统自带的服务停掉并禁用**，
-免得多跑一个没人管的、任何本机进程都能连的实例：
-
-```bash
-sudo systemctl disable --now guacd
-```
-
-### 4.2 从源码编译（需要更新版本，或发行版没有提供时）
-
-以 Ubuntu / Debian 为例，只编译 RDP 支持，装到 `/opt/guacamole`。其他发行版的依赖包名不同，参见
-[Apache Guacamole 安装手册](https://guacamole.apache.org/doc/gug/installing-guacamole.html)；网关只需要其中的
-**guacd 与 RDP 插件**，不需要 Tomcat、guacamole Web 应用或数据库。
+从源码编译（以 Ubuntu / Debian 为例，装到 `/opt/guacamole`；其他发行版的依赖包名参见
+[Apache Guacamole 安装手册](https://guacamole.apache.org/doc/gug/installing-guacamole.html)）：
 
 ```bash
 sudo apt install build-essential pkg-config libcairo2-dev libjpeg-turbo8-dev libpng-dev \
@@ -136,27 +176,11 @@ tar -xzf guacamole-server-$V.tar.gz && cd guacamole-server-$V
   --without-libwebsockets --without-pulse
 # 确认输出里有 "freerdp ............. yes (2.x)" 和 "RDP ........... yes"
 make -j"$(nproc)" && sudo make install
-/opt/guacamole/sbin/guacd -v
 ```
 
-用 `-guacd /opt/guacamole/sbin/guacd` 告诉网关它的位置。`make install` 已经把库路径写进了 guacd（RUNPATH），
-通常不需要再设 `LD_LIBRARY_PATH`；若把安装目录整体挪到了别处，guacd 会找不到自己的库，这时在
-[§6 systemd 服务](#6-systemd-服务) 里设置 `LD_LIBRARY_PATH=<新目录>/lib`。
-
-网关给 guacd 的环境变量只有 `PATH`、`LANG`，以及设置了的 `LD_LIBRARY_PATH`、`TZ`；数据密钥等其他环境变量不会传给它。
-
-### 4.3 网关如何找到 guacd
-
-依次查找：`-guacd` 指定的路径 → `$PATH` 中的 `guacd` → `/usr/sbin/guacd`、`/usr/local/sbin/guacd`、
-`/opt/guacamole/sbin/guacd`。
-
-已配置预置桌面时，网关启动时就拉起 guacd；否则在管理员打开控制台查看状态、或第一个用户连接时拉起。
-日志里会出现：
-
-```
-rdp: started /usr/sbin/guacd (pid 9293) on 127.0.0.1:33819
-guacd: guacd[9293]: INFO:  Guacamole proxy daemon (guacd) version 1.3.0 started
-```
+不在查找路径上时用 `-guacd /opt/guacamole/sbin/guacd` 指定。若把安装目录整体挪到了别处，guacd 会找不到自己的库，
+在 [§6 systemd 服务](#6-systemd-服务) 里设置 `LD_LIBRARY_PATH=<新目录>/lib`。自备的 guacd 在网关正常停止或
+异常退出时同样会被结束，但它为会话派生的进程在网关被 `kill -9` 时可能残留到会话结束——这是内置 guacd 打补丁解决的问题。
 
 ### 4.4 使用外部 guacd
 
@@ -220,9 +244,8 @@ ExecStart=/opt/webvpn/webvpn \
   -data-key /etc/webvpn/data.key \
   -magic-file /etc/webvpn/magic.txt \
   -allow-private
-# guacd 从源码装在 /opt/guacamole 时，在 ExecStart 里加 -guacd /opt/guacamole/sbin/guacd；
-# 只有挪动过安装目录时才需要：
-#Environment=LD_LIBRARY_PATH=/opt/guacamole/lib
+# linux_amd64 版内置 guacd，解压到 /var/lib/webvpn/guacd，无需任何参数。
+# 其他平台自备 guacd 时（§4.3），装在 /opt/guacamole 则在 ExecStart 里加 -guacd /opt/guacamole/sbin/guacd
 Restart=on-failure
 RestartSec=3
 NoNewPrivileges=yes
@@ -237,8 +260,8 @@ WantedBy=multi-user.target
 - `-allow-private`：允许访问内网地址。内网网关几乎总是需要；**用户在门户地址栏直连远程桌面时同样受它约束**。
 - 首次启动的其他初值（管理员、允许登录的账号、SMTP）可以在初始化页面里填，也可以用参数带上，
   见 [配置 → 非交互部署](configuration.md#非交互部署)。
-- guacd 是网关的子进程，随网关的服务一起启停，不需要单独的服务。在 Linux 上，网关进程意外退出时内核也会
-  结束 guacd。
+- guacd 是网关的子进程，随网关的服务一起启停，不需要单独的服务（`systemctl stop` 时 systemd 也会结束整个
+  cgroup）。不用 systemd、直接 `./webvpn …` 运行时同样如此：Ctrl+C、`kill`、`kill -9` 之后都不会留下 guacd 进程。
 - 上面的加固选项是常见的保守组合，本项目没有在真实 systemd 主机上逐项验证；若启动失败，先去掉它们排查。
 
 ```bash
@@ -319,17 +342,21 @@ Windows 侧需要：开启远程桌面、允许所用账号远程登录、防火
 键盘布局收在「更多选项」里（默认开启字体平滑、桌面壁纸、窗口主题、无损画质、按屏幕像素密度显示）。
 连接后在新标签页打开，工具栏收在顶部中间，鼠标移到顶边展开。
 
-## 10. 从 v0.12.x 升级
+## 10. 从 v0.12.x / v0.13.x 升级
 
-v0.13.0 首次启动时会**就地加密**两样东西：`webvpn-passkeys.json` 整个文件，以及 `config.json` 里的 SMTP 密码
+**从 v0.13.x 升级**：换二进制后重启即可，数据格式没有变化。v0.14.0 起 linux_amd64 版内置 guacd，此前为远程桌面
+安装的系统 guacd 不再使用：去掉服务里的 `-guacd …` 参数（留着它会继续用系统 guacd）、`LD_LIBRARY_PATH` 设置，
+确认日志里出现 `rdp: using the embedded guacd` 后，可以卸载系统的 guacd 软件包。
+
+**从 v0.12.x 升级**：v0.13.0 起首次启动时会**就地加密**两样东西：`webvpn-passkeys.json` 整个文件，以及 `config.json` 里的 SMTP 密码
 与 TLS 私钥。加密之后，**v0.12.x 再也读不懂它们**——所以升级前务必备份，回退时连同备份一起恢复。
 
 ```bash
 sudo systemctl stop webvpn
 sudo cp -a /var/lib/webvpn /var/lib/webvpn.bak-$(date +%F)     # 升级前的明文备份，回退用
 # 先准备数据密钥（§5.1）；不准备的话，网关会在 -config 同目录自动生成 webvpn-data.key
-sudo tar -xzf webvpn_v0.13.0_linux_amd64.tar.gz -C /opt/webvpn
-# 如需远程桌面：安装 guacd（§4），并在服务里加上相应参数
+sudo tar -xzf webvpn_v0.14.0_linux_amd64.tar.gz -C /opt/webvpn
+# linux_amd64 版内置 guacd；其他平台如需远程桌面：自备 guacd（§4.3）
 sudo systemctl start webvpn
 sudo journalctl -u webvpn -n 50
 ```
@@ -363,6 +390,8 @@ sudo grep -c '"format": "wvpn-sealed-v1"' /var/lib/webvpn/webvpn-passkeys.json  
 
 | 关键字 | 含义 |
 | --- | --- |
+| `rdp: using the embedded guacd (…), unpacked in 目录` | 使用内置 guacd，已解压并校验 |
+| `rdp: stopped N guacd process(es) left by an earlier run` | 清理了上次运行残留的内置 guacd 进程 |
 | `rdp: started … on 127.0.0.1:端口` | guacd 已由网关拉起 |
 | `rdp: guacd exited (…); restarting in …` | guacd 异常退出，网关按退避间隔重启 |
 | `rdp: 用户 → "桌面" (主机:端口) from IP connected as "Windows 账号" (…)` | 远程桌面会话开始；记录了 Windows 账号，**从不记录密码** |
@@ -373,9 +402,13 @@ sudo grep -c '"format": "wvpn-sealed-v1"' /var/lib/webvpn/webvpn-passkeys.json  
 
 常见问题：
 
-- **控制台显示 guacd 不可用：找不到 guacd** —— 没装，或不在查找路径上，用 `-guacd` 指定。
-- **guacd 启动后立即退出** —— 用 `guacd -v` 单独运行看报错；多为找不到库（挪动过源码安装目录时设置 `LD_LIBRARY_PATH`，§4.2），
-  或端口、权限问题（详见紧接着的 `guacd:` 日志）。
+- **`… permission denied: the file system under … may be mounted noexec`** —— 解压目录所在分区是 noexec，
+  用 `-guacd-dir` 换个目录（§4.1）。
+- **`… is writable by other users` / 解压失败** —— 解压目录（或其上层的 `guacd/`）的权限或属主不对，应为服务账号、0700；
+  也可以删掉整个 `guacd/` 目录，下次启动重新解压。
+- **控制台显示 guacd 不可用：找不到 guacd** —— 非 linux_amd64 平台没装 guacd，或不在查找路径上，用 `-guacd` 指定。
+- **guacd 启动后立即退出** —— 看紧接着的 `guacd:` 日志；自备的 guacd 可单独运行 `guacd -v` 看报错，多为找不到库
+  （挪动过源码安装目录时设置 `LD_LIBRARY_PATH`，§4.3）。
 - **远程桌面连上后很快断开、或一直停在「正在连接」** —— 检查 nginx 的 WebSocket 配置（§7）。
 - **剪贴板不同步** —— 浏览器首次读取剪贴板会询问权限，需允许；也可以用工具栏「剪贴板」面板手动收发。
   剪贴板方向受管理员设置限制，只传纯文本。
