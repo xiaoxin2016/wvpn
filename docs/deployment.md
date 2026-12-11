@@ -50,7 +50,7 @@ Debian 10 及以上、Ubuntu 20.04 及以上都满足）。这个平台的发行
 远程桌面已在 AlmaLinux 8.10、Debian 10、openEuler 22.03（均为未装任何 guacd / FreeRDP 的干净环境）和 Ubuntu 24.04
 上实测；麒麟 V10、UOS 未实测，它们的 glibc 同为 2.28。
 
-其他平台（Linux arm64、Windows、macOS）的发行包不带 guacd：网页代理照常可用，远程桌面需要在 Linux 上自行
+Windows、macOS 的发行包（同样只有 x86_64）不带 guacd：网页代理照常可用，远程桌面需要在 Linux 上自行
 安装 guacd（见 [§4.3](#43-其他平台自备-guacd)）。
 
 **网络**：
@@ -81,7 +81,7 @@ sudo install -d -o root   -g root   -m 0755 /opt/webvpn
 sudo install -d -o webvpn -g webvpn -m 0700 /var/lib/webvpn
 sudo install -d -o root   -g webvpn -m 0750 /etc/webvpn
 
-# 下载并校验（以 linux_amd64 为例；arm64 换成 linux_arm64）
+# 下载并校验（发行包只提供 x86_64 / amd64）
 V=v0.14.0
 cd /tmp
 curl -fLO https://github.com/xiaoxin2016/wvpn/releases/download/$V/webvpn_${V}_linux_amd64.tar.gz

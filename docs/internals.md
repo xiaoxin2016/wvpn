@@ -45,7 +45,7 @@ go build -o webvpn ./cmd/webvpn
 ```
 
 打版本时推一个 `v` 开头的 tag，GitHub Actions（`.github/workflows/release.yml`）会跑
-`go vet` 与全量测试，再交叉编译 linux/darwin/windows 各架构的静态二进制并发布 Release：
+`go vet` 与全量测试，再交叉编译 linux/darwin/windows 的 x86_64（amd64）静态二进制并发布 Release（不再发布 arm64）：
 
 ```bash
 git tag -a v0.1.0 -m "v0.1.0"
