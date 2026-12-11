@@ -80,6 +80,9 @@ type Options struct {
 	// PasskeyPath is the file passkeys are kept in. Empty keeps them in
 	// memory only, which is for tests.
 	PasskeyPath string
+	// PasskeyKey seals the passkey file: DataKeySize bytes, required with
+	// PasskeyPath.
+	PasskeyKey []byte
 	// MagicFile holds the word that reopens e-mail sign-in for an account
 	// with a passkey. It is read on every attempt; absent or empty, there is
 	// no way back to e-mail sign-in for such an account.
@@ -145,6 +148,10 @@ func (m *Manager) SetFallback(h http.Handler) {
 	defer m.mu.Unlock()
 	m.fallback = h
 }
+
+// GatewayOnly serves h on the gateway's own host only; anywhere else the
+// request goes where gatewayOnly sends it.
+func (m *Manager) GatewayOnly(h http.Handler) http.Handler { return m.gatewayOnly(h.ServeHTTP) }
 
 func (m *Manager) gatewayOnly(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -287,7 +294,7 @@ func New(opts Options) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
-	passkeys, err := loadPasskeys(opts.PasskeyPath)
+	passkeys, err := loadPasskeys(opts.PasskeyPath, opts.PasskeyKey)
 	if err != nil {
 		return nil, err
 	}
@@ -977,6 +984,8 @@ type adminConfig struct {
 	TLS           adminTLS           `json:"tls"`
 	SSO           store.SSO          `json:"sso"`
 	Headers       []store.HeaderRule `json:"headers"`
+	RDP           []store.RDPTarget  `json:"rdp"`
+	RDPDirect     store.RDPDirect    `json:"rdp_direct"`
 	Policy        store.Policy       `json:"policy"`
 }
 
@@ -1025,6 +1034,8 @@ func viewOf(c store.Config) adminConfig {
 		TLS:           tlsView(c.TLS),
 		SSO:           c.SSO,
 		Headers:       c.Headers,
+		RDP:           c.RDP,
+		RDPDirect:     c.RDPDirect,
 		Policy:        c.Policy,
 		SMTP: adminSMTP{
 			Addr:           c.SMTP.Addr,
@@ -1052,6 +1063,8 @@ func merge(in adminConfig, current store.Config) store.Config {
 		TLS:           mergeTLS(in.TLS, current.TLS),
 		SSO:           in.SSO,
 		Headers:       in.Headers,
+		RDP:           in.RDP,
+		RDPDirect:     in.RDPDirect,
 		Policy:        in.Policy,
 		SMTP: store.SMTP{
 			Addr:               in.SMTP.Addr,
@@ -1098,7 +1111,7 @@ func mergeTLS(in adminTLS, current store.TLS) store.TLS {
 }
 
 func (m *Manager) handleGetConfig(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "config": viewOf(m.store.Get())})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "config": viewOf(m.store.Get()), "rdp_layouts": store.RDPLayouts})
 }
 
 func (m *Manager) handleSetConfig(w http.ResponseWriter, r *http.Request) {

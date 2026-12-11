@@ -17,6 +17,7 @@ import (
 
 	"github.com/go-webauthn/webauthn/protocol"
 	"github.com/go-webauthn/webauthn/webauthn"
+	"github.com/xiaoxin2016/wvpn/internal/secret"
 )
 
 // Passkeys live in a file of their own rather than in the configuration.
@@ -27,7 +28,11 @@ import (
 // Keeping them apart means neither can overwrite the other.
 //
 // Nothing in the file is secret — a passkey's public half, its identifier and
-// a note — but it decides who can sign in, so it is written 0600 like the rest.
+// a note — but it decides who can sign in: whoever could add a public key to an
+// account could sign in as its owner. And it lists who works here and what
+// devices they use. So the file is sealed with AES-256-GCM under a key kept
+// apart from it: unreadable without the key, and refused whole if a single
+// byte has been changed.
 
 // maxNoteRunes bounds the note a user gives a passkey.
 const maxNoteRunes = 40
@@ -56,14 +61,47 @@ type passkeyFile struct {
 
 type passkeyStore struct {
 	path     string
+	key      []byte
 	mu       sync.Mutex
 	accounts map[string]*passkeyAccount
 }
 
-func loadPasskeys(path string) (*passkeyStore, error) {
-	s := &passkeyStore{path: path, accounts: map[string]*passkeyAccount{}}
+// sealedFile is the passkey file on disk.
+type sealedFile struct {
+	Format     string `json:"format"`
+	Alg        string `json:"alg"`
+	Nonce      []byte `json:"nonce"`
+	Ciphertext []byte `json:"ciphertext"`
+}
+
+const (
+	sealedFormat = "wvpn-sealed-v1"
+	sealedAlg    = "AES-256-GCM"
+	// passkeyAAD binds the ciphertext to its purpose: a sealed file made for
+	// something else does not open as the passkey file.
+	passkeyAAD = "webvpn-passkeys"
+	// DataKeySize is the size of the key that seals the passkey file.
+	DataKeySize = secret.KeySize
+)
+
+// PasskeyFileSealed reports whether the passkey file exists and is sealed, so
+// a missing key is not mistaken for a first run.
+func PasskeyFileSealed(path string) bool {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	var f sealedFile
+	return json.Unmarshal(data, &f) == nil && f.Format == sealedFormat
+}
+
+func loadPasskeys(path string, key []byte) (*passkeyStore, error) {
+	s := &passkeyStore{path: path, key: key, accounts: map[string]*passkeyAccount{}}
 	if path == "" {
 		return s, nil
+	}
+	if len(key) != DataKeySize {
+		return nil, fmt.Errorf("auth: the key sealing %s must be %d bytes", path, DataKeySize)
 	}
 	data, err := os.ReadFile(path)
 	switch {
@@ -72,8 +110,20 @@ func loadPasskeys(path string) (*passkeyStore, error) {
 	case err != nil:
 		return nil, fmt.Errorf("auth: reading %s: %w", path, err)
 	}
+	var sealed sealedFile
+	if err := json.Unmarshal(data, &sealed); err != nil {
+		return nil, fmt.Errorf("auth: parsing %s: %w", path, err)
+	}
+	plain, migrate := data, false
+	if sealed.Format == sealedFormat {
+		if plain, err = openSealed(key, sealed); err != nil {
+			return nil, fmt.Errorf("auth: %s cannot be opened: the data key is not the one it was sealed with, or the file has been altered", path)
+		}
+	} else {
+		migrate = true // written before passkey files were sealed
+	}
 	var f passkeyFile
-	if err := json.Unmarshal(data, &f); err != nil {
+	if err := json.Unmarshal(plain, &f); err != nil {
 		return nil, fmt.Errorf("auth: parsing %s: %w", path, err)
 	}
 	for email, a := range f.Accounts {
@@ -81,7 +131,30 @@ func loadPasskeys(path string) (*passkeyStore, error) {
 			s.accounts[strings.ToLower(email)] = a
 		}
 	}
+	if migrate {
+		s.mu.Lock()
+		err := s.save()
+		s.mu.Unlock()
+		if err != nil {
+			return nil, fmt.Errorf("auth: sealing %s: %w", path, err)
+		}
+	}
 	return s, nil
+}
+
+func seal(key, plain []byte) (sealedFile, error) {
+	nonce, ct, err := secret.Seal(key, plain, []byte(passkeyAAD))
+	if err != nil {
+		return sealedFile{}, err
+	}
+	return sealedFile{Format: sealedFormat, Alg: sealedAlg, Nonce: nonce, Ciphertext: ct}, nil
+}
+
+func openSealed(key []byte, f sealedFile) ([]byte, error) {
+	if f.Alg != sealedAlg {
+		return nil, fmt.Errorf("unknown algorithm %q", f.Alg)
+	}
+	return secret.Open(key, f.Nonce, f.Ciphertext, []byte(passkeyAAD))
 }
 
 // save writes the file atomically. The caller holds the lock.
@@ -89,7 +162,15 @@ func (s *passkeyStore) save() error {
 	if s.path == "" {
 		return nil
 	}
-	data, err := json.MarshalIndent(passkeyFile{Version: 1, Accounts: s.accounts}, "", "  ")
+	plain, err := json.Marshal(passkeyFile{Version: 1, Accounts: s.accounts})
+	if err != nil {
+		return err
+	}
+	sealed, err := seal(s.key, plain)
+	if err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(sealed, "", "  ")
 	if err != nil {
 		return err
 	}

@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>{{.Name}} · 远程桌面</title>
+<style>
+  :root{
+    color-scheme: light dark;
+    --bg:#f4f5f7; --card:#ffffff; --border:#e3e6ec; --line:#eef0f4;
+    --fg:#151a23; --muted:#6b7280; --faint:#9aa1ad;
+    --accent:#3b5bdb; --accent-fg:#ffffff; --accent-soft:#eef1fd;
+    --danger:#c0392f; --ok:#1d7a4c; --radius:14px;
+    --bar:rgba(20,24,33,.92); --bar-fg:#e8eaf0; --bar-line:rgba(255,255,255,.12);
+    --shadow:0 1px 2px rgba(16,24,40,.04), 0 12px 32px -12px rgba(16,24,40,.18);
+  }
+  @media (prefers-color-scheme: dark){
+    :root{
+      --bg:#0b0d12; --card:#141821; --border:#232a37; --line:#1c2230;
+      --fg:#e8eaf0; --muted:#9aa3b2; --faint:#6b7484;
+      --accent:#6b87f0; --accent-fg:#0b0d12; --accent-soft:#1a2133;
+      --danger:#ef7a70; --ok:#5ac08a;
+      --shadow:0 1px 2px rgba(0,0,0,.4), 0 20px 40px -20px rgba(0,0,0,.7);
+    }
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%; margin:0}
+  body{
+    background:var(--bg); color:var(--fg);
+    font:14px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+         "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", Roboto, sans-serif;
+    -webkit-font-smoothing:antialiased;
+  }
+  .hidden{display:none !important}
+
+  /* ---- session ---- */
+  #session{position:fixed; inset:0; background:#000; overflow:hidden}
+  #session.scroll{overflow:auto}
+  #display{position:absolute; left:0; top:0; outline:0}
+  #display.center{left:50%; top:50%; transform:translate(-50%,-50%)}
+  #bar{position:fixed; top:0; left:50%; transform:translateX(-50%); z-index:10;
+       display:flex; align-items:center; gap:2px; padding:4px; border-radius:0 0 10px 10px;
+       background:var(--bar); color:var(--bar-fg); font-size:13px; box-shadow:0 6px 18px rgba(0,0,0,.35);
+       transition:transform .18s ease}
+  #bar.tucked{transform:translate(-50%, calc(-100% + 6px))}
+  #bar button{background:none; border:0; color:inherit; font:inherit; padding:6px 10px; border-radius:7px; cursor:pointer; white-space:nowrap}
+  #bar button:hover, #bar button.on{background:rgba(255,255,255,.12)}
+  #bar .sep{width:1px; height:18px; background:var(--bar-line); margin:0 4px}
+  #bar .title{padding:0 10px; color:#aab2c0; max-width:220px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+  .menu{position:fixed; z-index:11; min-width:200px; background:var(--bar); color:var(--bar-fg); border-radius:10px;
+        padding:6px; box-shadow:0 10px 26px rgba(0,0,0,.45); font-size:13px}
+  .menu button{display:flex; justify-content:space-between; gap:18px; width:100%; background:none; border:0; color:inherit;
+        font:inherit; text-align:left; padding:7px 10px; border-radius:7px; cursor:pointer}
+  .menu button:hover{background:rgba(255,255,255,.12)}
+  .menu kbd{color:#97a0af; font:12px ui-monospace, SFMono-Regular, Menlo, monospace}
+  .menu .note{padding:6px 10px 4px; color:#97a0af; font-size:12px; line-height:1.5}
+  #keys-menu{width:290px}
+  #clip-panel{width:340px}
+  #clip-panel textarea{width:100%; height:120px; resize:vertical; margin:4px 0 6px; border-radius:7px; border:1px solid var(--bar-line);
+        background:rgba(0,0,0,.35); color:var(--bar-fg); font:12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; padding:7px}
+  #clip-panel .row{display:flex; gap:6px}
+  #clip-panel .row button{justify-content:center; background:rgba(255,255,255,.1)}
+  #overlay{position:fixed; inset:0; z-index:20; display:grid; place-items:center; background:rgba(0,0,0,.55); color:#e8eaf0}
+  #overlay .box{max-width:420px; text-align:center; padding:22px 26px; border-radius:12px; background:rgba(20,24,33,.95)}
+  #overlay .box p{margin:6px 0 0; color:#aab2c0; font-size:13px}
+  #overlay .box .acts{margin-top:16px; display:flex; gap:8px; justify-content:center}
+  #overlay .box button{border:0; border-radius:8px; padding:8px 14px; font:inherit; cursor:pointer; background:#3b5bdb; color:#fff}
+  #overlay .box button.ghost{background:rgba(255,255,255,.12)}
+  #toast{position:fixed; left:50%; bottom:22px; transform:translateX(-50%); z-index:30; background:var(--bar); color:var(--bar-fg);
+         padding:8px 14px; border-radius:9px; font-size:13px; box-shadow:0 6px 18px rgba(0,0,0,.35)}
+</style>
+</head>
+<body data-config="{{.Config}}" data-error="{{.Error}}">
+
+<section id="session">
+  <div id="display" tabindex="0"></div>
+  <div id="bar">
+    <span class="title" id="bar-title">{{.Name}}</span>
+    <span class="sep"></span>
+    <button id="btn-keys" type="button">组合键 ▾</button>
+    <button id="btn-clip" type="button">剪贴板</button>
+    <button id="btn-fit" type="button">适应窗口</button>
+    <button id="btn-full" type="button">全屏</button>
+    <span class="sep"></span>
+    <button id="btn-close" type="button">断开</button>
+  </div>
+</section>
+
+<div class="menu hidden" id="keys-menu">
+  <button data-keys="ctrl,alt,del">Ctrl+Alt+Del <kbd>安全选项 / 解锁</kbd></button>
+  <button data-keys="super">Win <kbd>开始菜单</kbd></button>
+  <button data-keys="super,r">Win+R <kbd>运行</kbd></button>
+  <button data-keys="super,e">Win+E <kbd>资源管理器</kbd></button>
+  <button data-keys="super,d">Win+D <kbd>显示桌面</kbd></button>
+  <button data-keys="alt,tab">Alt+Tab <kbd>切换窗口</kbd></button>
+  <button data-keys="alt,f4">Alt+F4 <kbd>关闭窗口</kbd></button>
+  <button data-keys="ctrl,esc">Ctrl+Esc <kbd>开始菜单</kbd></button>
+  <button data-keys="ctrl,shift,esc">Ctrl+Shift+Esc <kbd>任务管理器</kbd></button>
+  <button data-keys="print">PrintScreen <kbd>截屏</kbd></button>
+  <p class="note" id="keys-note">全屏后，Win、Alt+Tab、Esc 等按键会直接发送到远程桌面（Chrome / Edge）；长按 Esc 退出全屏。</p>
+</div>
+
+<div class="menu hidden" id="clip-panel">
+  <p class="note" id="clip-note"></p>
+  <textarea id="clip-text" spellcheck="false" placeholder="纯文本"></textarea>
+  <div class="row">
+    <button id="clip-send" type="button">发送到远程桌面</button>
+    <button id="clip-copy" type="button">复制到本机</button>
+  </div>
+</div>
+
+<div id="overlay">
+  <div class="box">
+    <strong id="ov-title"></strong>
+    <p id="ov-text"></p>
+    <div class="acts" id="ov-acts">
+      <button id="ov-portal" type="button">回到门户</button>
+      <button id="ov-close" type="button" class="ghost">关闭此页</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="hidden"></div>
+
+<script src="/rdp/assets/guacamole-common.js"></script>
+<script src="/rdp/assets/rdp.js"></script>
+</body>
+</html>

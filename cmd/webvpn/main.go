@@ -5,7 +5,9 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -25,6 +27,7 @@ import (
 	"time"
 
 	"github.com/xiaoxin2016/wvpn/internal/auth"
+	"github.com/xiaoxin2016/wvpn/internal/rdp"
 	"github.com/xiaoxin2016/wvpn/internal/store"
 	"github.com/xiaoxin2016/wvpn/internal/webvpn"
 )
@@ -61,6 +64,9 @@ type config struct {
 	noAuth        bool
 	configPath    string
 	passkeyPath   string
+	dataKeyPath   string
+	guacdBin      string
+	guacdAddr     string
 	magicFile     string
 	defaultDomain string
 	allowUsers    string
@@ -111,6 +117,12 @@ func main() {
 	flag.StringVar(&c.configPath, "config", "webvpn-config.json", "file holding the admin-editable access policy")
 	flag.StringVar(&c.passkeyPath, "passkeys", "",
 		"file holding users' passkeys (default: webvpn-passkeys.json next to -config)")
+	flag.StringVar(&c.dataKeyPath, "data-key", "",
+		"file holding the key that seals the passkey file and the configuration's SMTP password and TLS key (default: webvpn-data.key beside -config, created on first run); the "+dataKeyEnv+" environment variable, base64, takes precedence")
+	flag.StringVar(&c.guacdBin, "guacd", "",
+		"guacd executable for remote desktops, started and supervised by the gateway on a loopback port (default: guacd from $PATH or /usr/sbin)")
+	flag.StringVar(&c.guacdAddr, "guacd-addr", "",
+		"host:port of a guacd the operator runs instead; the gateway then starts none")
 	flag.StringVar(&c.magicFile, "magic-file", "",
 		"file holding the word that reopens e-mail sign-in for an account with a passkey (default: magic.txt next to the executable)")
 	flag.StringVar(&c.defaultDomain, "default-domain", "", "initial default e-mail domain, e.g. test.com")
@@ -169,14 +181,21 @@ func run(c config, logger *log.Logger) error {
 		return err
 	}
 
+	// The data key seals what is secret at rest: the passkey file, and the
+	// SMTP password and TLS private key in the configuration.
+	key, err := dataKey(c, logger)
+	if err != nil {
+		return err
+	}
+
 	// One JSON file holds everything an admin can change at runtime: who may
 	// sign in, which sites are reachable, how targets are addressed, and the
 	// portal's bookmarks.
-	cfg, err := store.LoadStore(c.configPath, store.Config{
+	cfg, err := store.LoadSealedStore(c.configPath, store.Config{
 		DefaultDomain: c.defaultDomain,
 		AllowedUsers:  splitCSV(c.allowUsers),
 		Admins:        splitCSV(c.admins),
-	})
+	}, key)
 	if err != nil {
 		return err
 	}
@@ -257,7 +276,7 @@ func run(c config, logger *log.Logger) error {
 	if c.noAuth {
 		logger.Print("warning: -no-auth is set; anyone who can reach this port can use the gateway")
 	} else {
-		manager, err := buildAuth(c, cfg, setupToken, serveTLS, logger)
+		manager, err := buildAuth(c, cfg, key, setupToken, serveTLS, logger)
 		if err != nil {
 			return err
 		}
@@ -267,6 +286,57 @@ func run(c config, logger *log.Logger) error {
 		handler = manager.Require(gateway)
 		manager.SetFallback(handler)
 		manager.Routes(mux)
+
+		// Remote desktops. guacd is a child of this process, on loopback,
+		// started once a desktop is configured or first opened.
+		daemon := rdp.NewDaemon(rdp.DaemonOptions{Bin: c.guacdBin, Addr: c.guacdAddr, Logger: logger})
+		defer daemon.Close()
+		desktops := rdp.New(rdp.Options{
+			Store:    cfg,
+			Daemon:   daemon,
+			Identity: identity{manager},
+			CheckTarget: func(_ context.Context, host string) error {
+				return guard.CheckHostLists(host)
+			},
+			// A typed host is held to what a typed web address is: the
+			// console's site policy, the command-line lists, and the
+			// internal-address guard on every address the name resolves to.
+			CheckDirect: func(ctx context.Context, host string) error {
+				check, err := guard.CheckTarget(host, false)
+				if err != nil {
+					return err
+				}
+				addrs, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+				if err != nil {
+					return err
+				}
+				for _, a := range addrs {
+					if err := guard.CheckDialAddr(a.Unmap(), check); err != nil {
+						return err
+					}
+				}
+				return nil
+			},
+			ClientIP: manager.ClientIP,
+			Logger:   logger,
+		})
+		desktops.Routes(mux, func(h http.Handler) http.Handler { return manager.GatewayOnly(manager.Require(h)) })
+		gateway.SetDesktops(func(email string) ([]webvpn.Desktop, bool) {
+			var out []webvpn.Desktop
+			for _, d := range desktops.Desktops(email) {
+				out = append(out, webvpn.Desktop{ID: d.ID, Name: d.Name, Note: d.Note})
+			}
+			return out, desktops.DirectEnabled()
+		})
+		if len(cfg.Get().RDP) > 0 {
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				if _, err := daemon.Start(ctx); err != nil {
+					logger.Printf("warning: remote desktops are configured but guacd is not running: %v", err)
+				}
+			}()
+		}
 	}
 	mux.Handle("/", handler)
 
@@ -442,6 +512,71 @@ func passkeyPath(c config) string {
 	return filepath.Join(filepath.Dir(c.configPath), "webvpn-passkeys.json")
 }
 
+// dataKeyEnv supplies the data key from outside the file system, as a secret
+// manager or systemd's LoadCredential would.
+const dataKeyEnv = "WVPN_DATA_KEY"
+
+// dataKey returns the key that seals what is secret at rest: from the environment,
+// else from its file, else — when there is nothing sealed yet — a new one,
+// written 0600. A sealed file whose key has gone missing stops the start: a
+// fresh key would make every passkey unreadable.
+func dataKey(c config, logger *log.Logger) ([]byte, error) {
+	if v := strings.TrimSpace(os.Getenv(dataKeyEnv)); v != "" {
+		key, err := base64.StdEncoding.DecodeString(v)
+		if err != nil || len(key) != auth.DataKeySize {
+			return nil, fmt.Errorf("%s must be %d bytes in base64 (openssl rand -base64 %d)", dataKeyEnv, auth.DataKeySize, auth.DataKeySize)
+		}
+		return key, nil
+	}
+	path := c.dataKeyPath
+	if path == "" {
+		path = filepath.Join(filepath.Dir(c.configPath), "webvpn-data.key")
+	}
+	data, err := os.ReadFile(path)
+	switch {
+	case err == nil:
+		key, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(data)))
+		if err != nil || len(key) != auth.DataKeySize {
+			return nil, fmt.Errorf("%s does not hold a %d-byte key in base64", path, auth.DataKeySize)
+		}
+		if info, err := os.Stat(path); err == nil && info.Mode().Perm()&0o077 != 0 {
+			logger.Printf("warning: %s is readable by other users (mode %v); chmod 600 it", path, info.Mode().Perm())
+		}
+		return key, nil
+	case !errors.Is(err, os.ErrNotExist):
+		return nil, fmt.Errorf("reading the data key: %w", err)
+	}
+	for _, f := range []struct {
+		path   string
+		sealed bool
+	}{{passkeyPath(c), auth.PasskeyFileSealed(passkeyPath(c))}, {c.configPath, store.ConfigSealed(c.configPath)}} {
+		if f.sealed {
+			return nil, fmt.Errorf("%s holds sealed data, but the data key %s is missing: restore the key file (or set %s); a new key would leave it unreadable", f.path, path, dataKeyEnv)
+		}
+	}
+	key := make([]byte, auth.DataKeySize)
+	if _, err := rand.Read(key); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return nil, err
+	}
+	// O_EXCL: never overwrite a key another process has just written.
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("creating the data key: %w", err)
+	}
+	if _, err := f.WriteString(base64.StdEncoding.EncodeToString(key) + "\n"); err != nil {
+		f.Close()
+		return nil, err
+	}
+	if err := f.Close(); err != nil {
+		return nil, err
+	}
+	logger.Printf("created the data key %s; back it up apart from the data it seals — without it the passkeys, the SMTP password and the TLS key cannot be read", path)
+	return key, nil
+}
+
 // magicPath finds the magic word: magic.txt beside the executable unless a
 // file is named. It is read on every use, so it is only checked here to say
 // what the operator has set up.
@@ -478,11 +613,13 @@ func magicPath(c config, logger *log.Logger) string {
 	return path
 }
 
-func buildAuth(c config, cfg *store.Store, setupToken string, serveTLS bool, logger *log.Logger) (*auth.Manager, error) {
+func buildAuth(c config, cfg *store.Store, key []byte, setupToken string, serveTLS bool, logger *log.Logger) (*auth.Manager, error) {
 	mailer, err := buildMailer(c, cfg, setupToken != "", logger)
 	if err != nil {
 		return nil, err
 	}
+
+	passkeys := passkeyPath(c)
 
 	return auth.New(auth.Options{
 		Store:             cfg,
@@ -490,7 +627,8 @@ func buildAuth(c config, cfg *store.Store, setupToken string, serveTLS bool, log
 		MailSubject:       c.mailSubject,
 		MailNotice:        mailNotice(c, cfg),
 		SetupToken:        setupToken,
-		PasskeyPath:       passkeyPath(c),
+		PasskeyPath:       passkeys,
+		PasskeyKey:        key,
 		MagicFile:         magicPath(c, logger),
 		PublicHTTPS:       cfg.PublicHTTPS,
 		SessionTTL:        c.sessionTTL,

@@ -162,6 +162,7 @@ func newPasskeyRig(t *testing.T) *passkeyRig {
 		Mailer:      mailer,
 		Logger:      log.New(os.Stderr, "test ", 0),
 		PasskeyPath: filepath.Join(dir, "passkeys.json"),
+		PasskeyKey:  testDataKey,
 		MagicFile:   magic,
 		Site: func() SiteInfo {
 			return SiteInfo{GatewayHost: testPortal, CookieDomain: ".wp.corp.test", LoginOrigin: testOrigin, NextDomain: "wp.corp.test"}
@@ -365,7 +366,7 @@ func TestPasskeyRegistrationAndSignIn(t *testing.T) {
 	}
 
 	// Passkeys survive a restart: they are in their own file.
-	reloaded, err := loadPasskeys(rig.m.opts.PasskeyPath)
+	reloaded, err := loadPasskeys(rig.m.opts.PasskeyPath, testDataKey)
 	if err != nil || !reloaded.has("alice@corp.test") {
 		t.Errorf("passkeys did not reach the file: %v", err)
 	}
@@ -661,10 +662,15 @@ func TestPasskeysNeedAPortalHostOfTheirOwn(t *testing.T) {
 	}
 }
 
+var testDataKey = bytes.Repeat([]byte{7}, DataKeySize)
+
 // The store keeps what it is given and nothing it should not.
 func TestPasskeyStoreRoundTrip(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "pk.json")
-	s, _ := loadPasskeys(path)
+	s, err := loadPasskeys(path, testDataKey)
+	if err != nil {
+		t.Fatal(err)
+	}
 	u, err := s.user("alice@corp.test")
 	if err != nil || len(u.WebAuthnID()) != 32 {
 		t.Fatalf("handle: %v %d", err, len(u.WebAuthnID()))
@@ -679,12 +685,70 @@ func TestPasskeyStoreRoundTrip(t *testing.T) {
 	if info.Mode().Perm() != 0o600 {
 		t.Errorf("passkey file mode %v, want 0600", info.Mode().Perm())
 	}
-	again, _ := loadPasskeys(path)
+	again, err := loadPasskeys(path, testDataKey)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if back, ok := again.byHandle(u.WebAuthnID()); !ok || back.email != "alice@corp.test" || len(back.creds) != 1 {
 		t.Errorf("after reload: %+v %v", back, ok)
 	}
-	if strings.Contains(mustRead(t, path), "alice@corp.test\":{\"handle\":\"\"") {
-		t.Error("handle not stored")
+}
+
+// On disk the file says nothing: no address, no note, no key material. It
+// opens only with its key, and not at all once altered.
+func TestPasskeyFileIsSealed(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pk.json")
+	s, _ := loadPasskeys(path, testDataKey)
+	s.user("alice@corp.test")
+	if err := s.add("alice@corp.test", webauthn.Credential{ID: []byte{1, 2, 3}, PublicKey: []byte("public-key-bytes")}, "办公室电脑", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	disk := mustRead(t, path)
+	for _, leak := range []string{"alice", "corp.test", "办公室", "public", "handle", "credential"} {
+		if strings.Contains(disk, leak) {
+			t.Errorf("the file on disk shows %q:\n%s", leak, disk)
+		}
+	}
+	if !PasskeyFileSealed(path) {
+		t.Error("the file is not recognised as sealed")
+	}
+
+	if _, err := loadPasskeys(path, bytes.Repeat([]byte{8}, DataKeySize)); err == nil {
+		t.Error("the file opened with another key")
+	}
+	if _, err := loadPasskeys(path, nil); err == nil {
+		t.Error("the file opened without a key")
+	}
+
+	// Change one byte of the ciphertext.
+	var f sealedFile
+	json.Unmarshal([]byte(disk), &f)
+	f.Ciphertext[len(f.Ciphertext)/2] ^= 1
+	altered, _ := json.Marshal(f)
+	os.WriteFile(path, altered, 0o600)
+	if _, err := loadPasskeys(path, testDataKey); err == nil {
+		t.Error("an altered file was accepted")
+	}
+}
+
+// A file written before sealing is read once and sealed in place.
+func TestPlainPasskeyFileIsSealedOnLoad(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pk.json")
+	plain := `{"version":1,"accounts":{"alice@corp.test":{"handle":"AQID","keys":[{"credential":{"id":"AQID"},"note":"phone","created":"2026-01-01T00:00:00Z"}]}}}`
+	os.WriteFile(path, []byte(plain), 0o600)
+	s, err := loadPasskeys(path, testDataKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s.has("alice@corp.test") {
+		t.Fatal("the plain file's passkeys were lost")
+	}
+	if !PasskeyFileSealed(path) || strings.Contains(mustRead(t, path), "alice") {
+		t.Errorf("the plain file was not sealed: %s", mustRead(t, path))
+	}
+	again, err := loadPasskeys(path, testDataKey)
+	if err != nil || !again.has("alice@corp.test") {
+		t.Errorf("after sealing: %v", err)
 	}
 }
 

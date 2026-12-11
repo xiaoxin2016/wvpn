@@ -1,17 +1,22 @@
 package store
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"encoding/pem"
 	"math/big"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/xiaoxin2016/wvpn/internal/secret"
 )
 
 func TestGlobMatch(t *testing.T) {
@@ -407,5 +412,69 @@ func TestRestoreValidation(t *testing.T) {
 	}
 	if err := Validate(normalizeConfig(Config{SSO: SSO{Mode: "nonsense"}})); err != nil {
 		t.Errorf("an unknown mode should normalize to the default: %v", err)
+	}
+}
+
+// The SMTP password and the TLS private key are sealed on disk under the
+// data key, each bound to its own field; everything else stays readable.
+func TestConfigSecretsAreSealed(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "cfg.json")
+	key := bytes.Repeat([]byte{9}, secret.KeySize)
+
+	// A file from before sealing: plain secrets, sealed in place on load.
+	certPEM, keyPEM := testKeyPair(t)
+	plain, _ := json.Marshal(Config{DefaultDomain: "corp.test",
+		SMTP: SMTP{Addr: "mail.corp.test:25", From: "vpn@corp.test", Password: "smtp-p@ss"},
+		TLS:  TLS{Cert: certPEM, Key: keyPEM}})
+	if err := os.WriteFile(path, plain, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	keyBody := strings.Split(keyPEM, "\n")[1]
+	s, err := LoadSealedStore(path, Config{}, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Get(); got.SMTP.Password != "smtp-p@ss" || got.TLS.Key != strings.TrimSpace(keyPEM) {
+		t.Fatalf("secrets not available in memory: %+v", got.SMTP)
+	}
+	disk, _ := os.ReadFile(path)
+	if strings.Contains(string(disk), "smtp-p@ss") || strings.Contains(string(disk), keyBody) {
+		t.Fatalf("a secret is still plain on disk:\n%s", disk)
+	}
+	if !strings.Contains(string(disk), "mail.corp.test:25") || !ConfigSealed(path) {
+		t.Error("the rest of the file should stay readable, and the file should count as sealed")
+	}
+
+	// Saving through the console keeps them sealed.
+	c := s.Get()
+	c.SMTP.Password = "new-p@ss"
+	if err := s.Set(c); err != nil {
+		t.Fatal(err)
+	}
+	disk, _ = os.ReadFile(path)
+	if strings.Contains(string(disk), "new-p@ss") {
+		t.Fatal("a password saved through the console was written in plain text")
+	}
+	again, err := LoadSealedStore(path, Config{}, key)
+	if err != nil || again.Get().SMTP.Password != "new-p@ss" {
+		t.Fatalf("reload: %v", err)
+	}
+
+	// Without the key, with another key, or with the two fields swapped, it
+	// does not load.
+	if _, err := LoadStore(path, Config{}); err == nil {
+		t.Error("sealed secrets loaded without a key")
+	}
+	if _, err := LoadSealedStore(path, Config{}, bytes.Repeat([]byte{8}, secret.KeySize)); err == nil {
+		t.Error("sealed secrets opened with another key")
+	}
+	var raw map[string]map[string]any
+	json.Unmarshal(disk, &raw)
+	raw["smtp"]["password"], raw["tls"]["key"] = raw["tls"]["key"], raw["smtp"]["password"]
+	swapped, _ := json.Marshal(raw)
+	os.WriteFile(path, swapped, 0o600)
+	if _, err := LoadSealedStore(path, Config{}, key); err == nil {
+		t.Error("a sealed value opened in the other field")
 	}
 }

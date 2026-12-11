@@ -21,6 +21,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/xiaoxin2016/wvpn/internal/secret"
 )
 
 // Config is the whole persisted configuration. The JSON shape is flat and
@@ -52,6 +54,10 @@ type Config struct {
 	// Headers are request headers added to what the gateway sends particular
 	// sites.
 	Headers []HeaderRule `json:"headers"`
+	// RDP lists the remote desktops users may open in the browser.
+	RDP []RDPTarget `json:"rdp"`
+	// RDPDirect governs desktops users reach by typing a host.
+	RDPDirect RDPDirect `json:"rdp_direct"`
 	// Policy holds the runtime knobs an operator tunes without a restart.
 	Policy Policy `json:"policy"`
 }
@@ -330,12 +336,42 @@ type Store struct {
 	sso siteRules
 	// headers is the parsed form of Headers, read on every proxied request.
 	headers []headerRule
+	// key seals the configuration's secrets on disk; nil keeps them plain.
+	key []byte
 }
+
+// The configuration's secrets: the SMTP password and the TLS private key. On
+// disk each is sealed with the data key and bound to its field, so a sealed
+// value moved to the other field does not open; everything else in the file
+// stays readable and editable by hand.
+const (
+	aadSMTPPassword = "webvpn-config:smtp.password"
+	aadTLSKey       = "webvpn-config:tls.key"
+)
 
 // LoadStore reads path, falling back to def when the file does not exist yet.
 // The defaults are written out so an operator has a file to edit.
-func LoadStore(path string, def Config) (*Store, error) {
-	s := &Store{path: path, cfg: normalizeConfig(def)}
+func LoadStore(path string, def Config) (*Store, error) { return LoadSealedStore(path, def, nil) }
+
+// ConfigSealed reports whether the file at path holds sealed secrets, so a
+// missing data key is not mistaken for a first run.
+func ConfigSealed(path string) bool {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	var c Config
+	if json.Unmarshal(data, &c) != nil {
+		return false
+	}
+	return secret.IsSealed(c.SMTP.Password) || secret.IsSealed(c.TLS.Key)
+}
+
+// LoadSealedStore is LoadStore with the configuration's secrets sealed under
+// key. Secrets a file holds in plain text, as written before sealing, are
+// sealed in place at once.
+func LoadSealedStore(path string, def Config, key []byte) (*Store, error) {
+	s := &Store{path: path, cfg: normalizeConfig(def), key: key}
 	defer func() {
 		s.rules, _ = parseSites(s.cfg.Access.Sites)
 		s.sso, _ = parseSites(s.cfg.SSO.Hosts)
@@ -348,7 +384,17 @@ func LoadStore(path string, def Config) (*Store, error) {
 		if err := json.Unmarshal(data, &cfg); err != nil {
 			return nil, fmt.Errorf("store: parsing %s: %w", path, err)
 		}
+		plain := (cfg.SMTP.Password != "" && !secret.IsSealed(cfg.SMTP.Password)) ||
+			(cfg.TLS.Key != "" && !secret.IsSealed(cfg.TLS.Key))
+		if err := s.openSecrets(&cfg); err != nil {
+			return nil, fmt.Errorf("store: %s: %w", path, err)
+		}
 		s.cfg = normalizeConfig(cfg)
+		if plain && key != nil {
+			if err := s.save(); err != nil {
+				return nil, fmt.Errorf("store: sealing the secrets in %s: %w", path, err)
+			}
+		}
 	case errors.Is(err, os.ErrNotExist):
 		if path != "" {
 			if err := s.save(); err != nil {
@@ -380,6 +426,8 @@ func normalizeConfig(c Config) Config {
 	}
 	c.SSO.Hosts = cleanPatterns(c.SSO.Hosts)
 	c.Headers = normalizeHeaderRules(c.Headers)
+	c.RDP = normalizeRDPTargets(c.RDP)
+	c.RDPDirect = normalizeRDPDirect(c.RDPDirect)
 
 	if c.Policy.SessionMinutes < 0 {
 		c.Policy.SessionMinutes = 0
@@ -458,6 +506,10 @@ func (c Config) clone() Config {
 	c.Access.Sites = append([]string(nil), c.Access.Sites...)
 	c.SSO.Hosts = append([]string(nil), c.SSO.Hosts...)
 	c.Headers = append([]HeaderRule(nil), c.Headers...)
+	c.RDP = append([]RDPTarget(nil), c.RDP...)
+	for i := range c.RDP {
+		c.RDP[i].Users = append([]string(nil), c.RDP[i].Users...)
+	}
 	groups := make([]Group, len(c.Bookmarks))
 	copy(groups, c.Bookmarks)
 	for i := range groups {
@@ -535,6 +587,12 @@ func Validate(c Config) error {
 		return fmt.Errorf("按域名生效时 SSO 域名清单不能为空")
 	}
 	if err := validateHeaderRules(c.Headers); err != nil {
+		return err
+	}
+	if err := validateRDPTargets(c.RDP); err != nil {
+		return err
+	}
+	if err := validateRDPDirect(c.RDPDirect); err != nil {
 		return err
 	}
 	if n := c.Policy.SessionMinutes; n != 0 && (n < MinSessionMinutes || n > MaxSessionMinutes) {
@@ -649,11 +707,42 @@ func validateBookmarkURL(raw string) error {
 }
 
 // save writes the config atomically. The caller holds the lock.
+// openSecrets replaces the sealed secrets in c with their plain text.
+func (s *Store) openSecrets(c *Config) error {
+	for _, f := range []struct {
+		v   *string
+		aad string
+	}{{&c.SMTP.Password, aadSMTPPassword}, {&c.TLS.Key, aadTLSKey}} {
+		if !secret.IsSealed(*f.v) {
+			continue
+		}
+		if s.key == nil {
+			return errors.New("the SMTP password or TLS key is sealed, but no data key was given")
+		}
+		plain, err := secret.OpenString(s.key, *f.v, f.aad)
+		if err != nil {
+			return errors.New("a sealed secret cannot be opened: the data key is not the one it was sealed with, or the value has been altered")
+		}
+		*f.v = plain
+	}
+	return nil
+}
+
 func (s *Store) save() error {
 	if s.path == "" {
 		return nil
 	}
-	data, err := json.MarshalIndent(s.cfg, "", "  ")
+	out := s.cfg
+	if s.key != nil {
+		var err error
+		if out.SMTP.Password, err = secret.SealString(s.key, out.SMTP.Password, aadSMTPPassword); err != nil {
+			return err
+		}
+		if out.TLS.Key, err = secret.SealString(s.key, out.TLS.Key, aadTLSKey); err != nil {
+			return err
+		}
+	}
+	data, err := json.MarshalIndent(out, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -672,8 +761,10 @@ func (s *Store) save() error {
 }
 
 var (
-	domainRe  = regexp.MustCompile(`^[a-z0-9]([a-z0-9\-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9\-]*[a-z0-9])?)+$`)
-	patternRe = regexp.MustCompile(`^[a-z0-9!#$%&'*+/=?^_` + "`" + `{|}~.\-@\[\]]+$`)
+	// hostLabelRe is a single-label host name, as an intranet machine often has.
+	hostLabelRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9\-]*[a-z0-9])?$`)
+	domainRe    = regexp.MustCompile(`^[a-z0-9]([a-z0-9\-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9\-]*[a-z0-9])?)+$`)
+	patternRe   = regexp.MustCompile(`^[a-z0-9!#$%&'*+/=?^_` + "`" + `{|}~.\-@\[\]]+$`)
 )
 
 // NormalizeEmail turns what the user typed into a full address, applying the

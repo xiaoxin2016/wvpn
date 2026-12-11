@@ -87,6 +87,8 @@
   }
   .item:hover{border-color:var(--accent); transform:translateY(-1px);
               box-shadow:0 6px 18px -10px rgba(16,24,40,.35)}
+  .avatar.rdp{background:var(--accent-soft, #eef1fd); color:var(--accent, #3b5bdb)}
+  .avatar.rdp svg{width:18px; height:18px; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round}
   .avatar{
     flex:none; width:32px; height:32px; border-radius:9px; display:grid; place-items:center;
     font-size:14px; font-weight:600; color:#fff; background:var(--accent);
@@ -121,11 +123,12 @@
   </div>
   <div class="hero">
     <h1>访问内部站点</h1>
-    <p>输入地址即可通过网关访问，支持 http 与 https，可带端口。站点在新标签页中打开，门户保持不动。</p>
+    <p>输入地址即可通过网关访问，支持 http 与 https{{if .RDP}}，也可以选 rdp 打开远程桌面{{end}}，可带端口。站点在新标签页中打开，门户保持不动。</p>
     <form class="jump" action="/_wv/go" method="get" id="jump" target="_blank">
       <select id="scheme" aria-label="协议">
         <option value="https">https</option>
         <option value="http">http</option>
+        {{if .RDP}}<option value="rdp">rdp</option>{{end}}
       </select>
       <input id="addr" name="addr" type="text" autocomplete="off" autocapitalize="off"
              spellcheck="false" placeholder="host.example.com[:端口]/path　（按 / 聚焦）">
@@ -145,6 +148,23 @@
     </div>
     <div class="grid" id="recent"></div>
   </section>
+
+  {{if .Desktops}}
+  <section>
+    <div class="head"><h2>远程桌面</h2></div>
+    <div class="grid">
+      {{range .Desktops}}
+      <a class="item desktop" href="{{.Href}}" data-rdp="{{.ID}}">
+        <span class="avatar rdp" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg></span>
+        <span class="meta">
+          <span class="t">{{.Name}}</span>
+          <span class="u">{{if .Note}}{{.Note}}{{else}}远程桌面 (RDP){{end}}</span>
+        </span>
+      </a>
+      {{end}}
+    </div>
+  </section>
+  {{end}}
 
   {{range .Categories}}
   <section>
@@ -221,9 +241,21 @@
     });
   }
 
+  const addrHint = $("addr").placeholder;
+  $("scheme").addEventListener("change", function(){
+    $("addr").placeholder = this.value === "rdp" ? "主机名或 IP[:端口]，例如 10.1.2.3 或 jump01.corp.local" : addrHint;
+    $("addr").focus();
+  });
+
   $("jump").addEventListener("submit", function(ev){
     let raw = $("addr").value.trim();
     if (!raw){ ev.preventDefault(); $("addr").focus(); return; }
+    // A remote desktop opens the connect card; only web addresses go to the proxy.
+    if (/^rdp:\/\//i.test(raw) || (!/^[a-z][a-z0-9+.\-]*:\/\//i.test(raw) && $("scheme").value === "rdp")) {
+      ev.preventDefault();
+      if (window.WebRDP) window.WebRDP.open({host: raw.replace(/^rdp:\/\//i, "").replace(/\/+$/, "")});
+      return;
+    }
     const full = /^[a-z][a-z0-9+.\-]*:\/\//i.test(raw) ? raw : $("scheme").value + "://" + raw;
     $("url").value = full;
     $("addr").removeAttribute("name");
@@ -296,5 +328,6 @@
     });
   })();
 </script>
+{{if .RDPScript}}<script src="/rdp/assets/connect.js"></script>{{end}}
 </body>
 </html>

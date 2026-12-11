@@ -113,6 +113,21 @@ func (g *Guard) CheckHost(host string) error {
 	return err
 }
 
+// CheckHostLists applies only the operator's -allow and -deny lists. Remote
+// desktops use it: an administrator names them explicitly, and they are
+// internal machines by nature, so the internal-address guard and the console's
+// browsing policy are not theirs; the command-line boundary still is.
+func (g *Guard) CheckHostLists(host string) error {
+	name := strings.Trim(host, "[]")
+	if len(g.AllowHosts) > 0 && !hostMatches(name, g.AllowHosts) {
+		return fmt.Errorf("host %q is not on the -allow list", name)
+	}
+	if hostMatches(name, g.DenyHosts) {
+		return fmt.Errorf("host %q is on the -deny list", name)
+	}
+	return nil
+}
+
 // CheckTarget applies the name-based policy. It runs before DNS resolution, so
 // it is only half of the story: CheckDialAddr closes the DNS-rebinding gap and
 // applies the address rules.
