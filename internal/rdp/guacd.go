@@ -31,6 +31,9 @@ type Daemon struct {
 	// external is an operator-run guacd the gateway connects to instead of
 	// starting its own.
 	external string
+	// bundleDir is where the embedded guacd is unpacked.
+	bundleDir string
+	embedded  bool
 
 	mu      sync.Mutex
 	addr    string
@@ -48,8 +51,11 @@ type DaemonOptions struct {
 	// Bin is the guacd executable. Empty means look for one.
 	Bin string
 	// Addr, when set, is a guacd the operator runs; the gateway starts none.
-	Addr   string
-	Logger *log.Logger
+	Addr string
+	// BundleDir is where the guacd this build carries is unpacked. Without
+	// it, or in a build that carries none, guacd is looked for on the system.
+	BundleDir string
+	Logger    *log.Logger
 }
 
 // guacdPaths are where packages put guacd, tried after $PATH.
@@ -74,7 +80,7 @@ func FindGuacd(bin string) (string, error) {
 // NewDaemon prepares guacd without starting it.
 func NewDaemon(o DaemonOptions) *Daemon {
 	ctx, cancel := context.WithCancel(context.Background())
-	d := &Daemon{bin: o.Bin, external: o.Addr, logger: o.Logger, ready: make(chan struct{}), ctx: ctx, cancel: cancel, done: make(chan struct{})}
+	d := &Daemon{bin: o.Bin, external: o.Addr, bundleDir: o.BundleDir, logger: o.Logger, ready: make(chan struct{}), ctx: ctx, cancel: cancel, done: make(chan struct{})}
 	if d.logger == nil {
 		d.logger = log.New(io.Discard, "", 0)
 	}
@@ -116,7 +122,7 @@ func (d *Daemon) Start(ctx context.Context) (string, error) {
 func (d *Daemon) Status() map[string]any {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	st := map[string]any{"external": d.external != "", "version": d.version}
+	st := map[string]any{"external": d.external != "", "embedded": d.embedded, "version": d.version}
 	select {
 	case <-d.ready:
 		st["state"] = "running"
@@ -157,16 +163,17 @@ func (d *Daemon) supervise() {
 	// as it supervises, so guacd is stopped by the gateway's death and
 	// nothing else.
 	runtime.LockOSThread()
-	bin, err := FindGuacd(d.bin)
+	run, err := d.resolve()
 	if err != nil {
 		d.fail(err)
+		d.logger.Printf("rdp: %v", err)
 		return
 	}
-	d.probeVersion(bin)
+	d.probeVersion(run)
 	backoff := time.Second
 	for d.ctx.Err() == nil {
 		began := time.Now()
-		err := d.runOnce(bin)
+		err := d.runOnce(run)
 		if d.ctx.Err() != nil {
 			return
 		}
@@ -184,6 +191,39 @@ func (d *Daemon) supervise() {
 	}
 }
 
+// guacdRun is how to start a guacd.
+type guacdRun struct {
+	bin string
+	dir string // working directory; empty for the gateway's own
+	env []string
+	// own is set for the embedded guacd: its executable is the gateway's
+	// alone, so every process running it is one of this gateway's.
+	own bool
+}
+
+// resolve decides which guacd to run: the one named with -guacd, else the one
+// this build carries, else one installed on the system.
+func (d *Daemon) resolve() (guacdRun, error) {
+	if d.bin == "" && EmbeddedGuacd() && d.bundleDir != "" {
+		u, err := unpackBundle(d.bundleDir)
+		if err != nil {
+			return guacdRun{}, fmt.Errorf("unpacking the embedded guacd into %s: %w", d.bundleDir, err)
+		}
+		d.mu.Lock()
+		d.embedded = true
+		d.mu.Unlock()
+		d.logger.Printf("rdp: using the embedded guacd (%s), unpacked in %s", u.info, u.dir)
+		// Its own libraries, and none of the system's in their place; run in
+		// its own directory, where FreeRDP finds its plugins.
+		return guacdRun{bin: u.bin, dir: u.dir, env: guacdEnv(u.libPath), own: true}, nil
+	}
+	bin, err := FindGuacd(d.bin)
+	if err != nil {
+		return guacdRun{}, err
+	}
+	return guacdRun{bin: bin, env: guacdEnv("")}, nil
+}
+
 func (d *Daemon) fail(err error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -195,10 +235,12 @@ func (d *Daemon) fail(err error) {
 	}
 }
 
-func (d *Daemon) probeVersion(bin string) {
+func (d *Daemon) probeVersion(run guacdRun) {
 	ctx, cancel := context.WithTimeout(d.ctx, 5*time.Second)
 	defer cancel()
-	out, _ := exec.CommandContext(ctx, bin, "-v").CombinedOutput()
+	cmd := exec.CommandContext(ctx, run.bin, "-v")
+	cmd.Env, cmd.Dir = run.env, run.dir
+	out, _ := cmd.CombinedOutput()
 	v := strings.TrimSpace(string(out))
 	if i := strings.LastIndex(v, "version "); i >= 0 {
 		v = strings.TrimSpace(v[i+len("version "):])
@@ -209,7 +251,7 @@ func (d *Daemon) probeVersion(bin string) {
 }
 
 // runOnce starts guacd on a free loopback port and waits for it to exit.
-func (d *Daemon) runOnce(bin string) error {
+func (d *Daemon) runOnce(run guacdRun) error {
 	port, err := freePort()
 	if err != nil {
 		return err
@@ -217,8 +259,15 @@ func (d *Daemon) runOnce(bin string) error {
 	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 	// -f stays in the foreground, so the gateway owns the process; its log
 	// goes to stderr, which is folded into the gateway's own.
-	cmd := exec.Command(bin, "-f", "-b", "127.0.0.1", "-l", strconv.Itoa(port), "-L", "info")
-	cmd.Env = guacdEnv()
+	if run.own {
+		// Left by a gateway that was killed before it could stop them.
+		if n := killByExe(run.bin, syscall.SIGKILL); n > 0 {
+			d.logger.Printf("rdp: stopped %d guacd process(es) left by an earlier run", n)
+		}
+	}
+	cmd := exec.Command(run.bin, "-f", "-b", "127.0.0.1", "-l", strconv.Itoa(port), "-L", "info")
+	cmd.Dir = run.dir
+	cmd.Env = run.env
 	setParentDeath(cmd)
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
@@ -226,9 +275,12 @@ func (d *Daemon) runOnce(bin string) error {
 	}
 	cmd.Stdout = cmd.Stderr
 	if err := cmd.Start(); err != nil {
+		if run.own && errors.Is(err, syscall.EACCES) {
+			return fmt.Errorf("%w: the file system under %s may be mounted noexec; name another directory with -guacd-dir", err, run.dir)
+		}
 		return err
 	}
-	d.logger.Printf("rdp: started %s (pid %d) on %s", bin, cmd.Process.Pid, addr)
+	d.logger.Printf("rdp: started %s (pid %d) on %s", run.bin, cmd.Process.Pid, addr)
 	logged := make(chan struct{})
 	go func() {
 		defer close(logged)
@@ -238,13 +290,24 @@ func (d *Daemon) runOnce(bin string) error {
 		}
 	}()
 
+	// guacd's exit is taken from the process itself, not from its log pipe
+	// closing, which waits on every process holding the pipe. The last lines
+	// are read before the pipe is closed, if they come within a moment.
 	exited := make(chan error, 1)
 	go func() {
-		<-logged
-		exited <- cmd.Wait()
+		state, err := cmd.Process.Wait()
+		select {
+		case <-logged:
+		case <-time.After(200 * time.Millisecond):
+		}
+		if err == nil && !state.Success() {
+			err = errors.New(state.String())
+		}
+		stderr.Close()
+		exited <- err
 	}()
 	if err := d.awaitListening(addr, exited); err != nil {
-		_ = cmd.Process.Kill()
+		killGroup(cmd.Process, syscall.SIGKILL)
 		<-exited
 		return err
 	}
@@ -257,13 +320,22 @@ func (d *Daemon) runOnce(bin string) error {
 	case err := <-exited:
 		return err
 	case <-d.ctx.Done():
-		// Ask first; guacd ends its connections on SIGTERM.
-		_ = cmd.Process.Signal(syscall.SIGTERM)
+		// guacd serves each connection from a process of its own, which moves
+		// into a process group of its own. The embedded guacd's are found by
+		// their executable and ended at once; the connections are going away
+		// with the gateway in any case.
+		if run.own {
+			killByExe(run.bin, syscall.SIGKILL)
+		}
+		killGroup(cmd.Process, syscall.SIGTERM)
 		select {
 		case <-exited:
 		case <-time.After(5 * time.Second):
-			_ = cmd.Process.Kill()
-			<-exited
+			killGroup(cmd.Process, syscall.SIGKILL)
+			select {
+			case <-exited:
+			case <-time.After(5 * time.Second):
+			}
 		}
 		d.logger.Print("rdp: guacd stopped")
 		return nil
@@ -291,13 +363,17 @@ func (d *Daemon) awaitListening(addr string, exited <-chan error) error {
 
 // guacdEnv is the environment guacd starts with: only what it needs to find
 // its libraries and format its log. Nothing else of the gateway's — the data
-// key may be among it — is passed on.
-func guacdEnv() []string {
+// key may be among it — is passed on. libPath, when set, replaces whatever
+// library path the gateway was started with.
+func guacdEnv(libPath string) []string {
 	env := []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C.UTF-8"}
-	for _, k := range []string{"LD_LIBRARY_PATH", "TZ"} {
-		if v, ok := os.LookupEnv(k); ok {
-			env = append(env, k+"="+v)
-		}
+	if libPath != "" {
+		env = append(env, "LD_LIBRARY_PATH="+libPath)
+	} else if v, ok := os.LookupEnv("LD_LIBRARY_PATH"); ok {
+		env = append(env, "LD_LIBRARY_PATH="+v)
+	}
+	if v, ok := os.LookupEnv("TZ"); ok {
+		env = append(env, "TZ="+v)
 	}
 	return env
 }

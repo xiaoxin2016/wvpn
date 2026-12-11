@@ -25,7 +25,8 @@
 | `-config` | `webvpn-config.json` | 管理后台可写的策略文件 |
 | `-passkeys` | `-config` 同目录下的 `webvpn-passkeys.json` | 用户的 Passkey，AES-256-GCM 加密保存（0600），与策略文件一起备份 |
 | `-data-key` | `-config` 同目录下的 `webvpn-data.key` | 数据密钥：加密 Passkey 文件，以及配置中的 SMTP 密码与 TLS 私钥（0600，首次启动自动生成）；环境变量 `WVPN_DATA_KEY`（base64）优先，见 [静态数据加密](#静态数据加密) |
-| `-guacd` | 依次找 `$PATH`、`/usr/sbin`、`/usr/local/sbin`、`/opt/guacamole/sbin` | 远程桌面用的 guacd 可执行文件。网关自己拉起并管理它，只监听 127.0.0.1 的随机端口，见 [远程桌面](#远程桌面webrdp) |
+| `-guacd` | linux_amd64 版用内置 guacd；其他平台依次找 `$PATH`、`/usr/sbin`、`/usr/local/sbin`、`/opt/guacamole/sbin` | 远程桌面用的 guacd 可执行文件，给出时不再用内置的。网关自己拉起并管理它，只监听 127.0.0.1 的随机端口，见 [远程桌面](#远程桌面webrdp) |
+| `-guacd-dir` | `-config` 同目录下的 `guacd/` | 内置 guacd 的解压与运行目录（0700，不能在 noexec 分区上） |
 | `-guacd-addr` | — | 改用运维自己运行的 guacd（`host:port`），网关不再拉起 guacd |
 | `-magic-file` | 程序所在目录下的 `magic.txt` | 让已配置 Passkey 的账号退回邮箱验证码登录的 magic word，见 [Passkey](#passkey) |
 | `-default-domain` / `-allow-user` / `-admin` | — | 策略文件不存在时的初始值 |
@@ -366,10 +367,12 @@ chmod 600 /opt/webvpn/magic.txt
 ## 远程桌面（WebRDP）
 
 在浏览器里打开 Windows 远程桌面。RDP 由 Apache Guacamole 的 **guacd**（基于 FreeRDP）完成，网关负责登录、授权、
-审计和转发，浏览器端使用 guacamole-common-js 绘制画面。安装 guacd 见 [部署手册 → 安装 guacd](deployment.md#4-安装-guacd远程桌面)。
+审计和转发，浏览器端使用 guacamole-common-js 绘制画面。linux_amd64 版**内置编译好的 guacd**（guacamole-server 1.6.0 +
+FreeRDP 2.11.7），无需另装；其他平台见 [部署手册 → 远程桌面的 guacd](deployment.md#4-远程桌面的-guacd)。
 
-**guacd 由网关管理**：网关以子进程方式启动它，只监听 127.0.0.1 上每次随机选的端口；它异常退出时按退避间隔
-重启（1 秒起，最长 30 秒），网关退出时一并结束（Linux 上网关进程意外死亡时由内核结束它）。已配置预置桌面时
+**guacd 由网关管理**：内置的 guacd 先解压到 `-guacd-dir`（默认 `-config` 同目录下的 `guacd/`）并逐个文件校验，
+再以子进程方式启动，只监听 127.0.0.1 上每次随机选的端口；它异常退出时按退避间隔重启（1 秒起，最长 30 秒），
+网关退出时连同各会话进程一并结束（Linux 上网关进程意外死亡时由内核结束它们）。已配置预置桌面时
 网关启动即拉起 guacd，否则在管理员查看控制台状态或第一个用户连接时拉起。guacd 的日志以 `guacd:` 开头并入
 网关日志。
 

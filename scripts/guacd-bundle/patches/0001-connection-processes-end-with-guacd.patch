@@ -1,0 +1,39 @@
+# Connection processes end when the guacd that forked them does.
+#
+# guacd serves each connection from a process it forks, which then moves into
+# a process group of its own; when guacd ends, those processes stay behind,
+# re-parented to init, holding their RDP connections open. With the parent-death
+# signal set, they end with guacd, and guacd ends with the gateway.
+
+--- a/src/guacd/proc.c	2026-12-11 06:47:50.017091434 +0000
++++ b/src/guacd/proc.c	2026-12-11 06:47:50.031217842 +0000
+@@ -43,6 +43,7 @@
+ #include <sys/types.h>
+ #include <sys/socket.h>
+ #include <sys/wait.h>
++#include <sys/prctl.h>
+ 
+ /**
+  * Parameters for the user thread.
+@@ -451,6 +452,7 @@
+     proc->client->log_handler = guacd_client_log;
+ 
+     /* Fork */
++    pid_t parent = getpid();
+     proc->pid = fork();
+     if (proc->pid < 0) {
+         guacd_log(GUAC_LOG_ERROR, "Cannot fork child process: %s", strerror(errno));
+@@ -464,6 +466,13 @@
+     /* Child */
+     else if (proc->pid == 0) {
+ 
++        /* End with the guacd that started this connection process. It moves
++         * into a process group of its own below, so without this it would
++         * outlive guacd, and the gateway running guacd, holding its RDP
++         * connection open. (WebVPN patch.) */
++        if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent)
++            _exit(1);
++
+         /* Communicate with parent */
+         proc->fd_socket = parent_socket;
+         close(child_socket);
