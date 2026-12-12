@@ -974,6 +974,7 @@ func (m *Manager) requireAdminAPI(next http.HandlerFunc) http.HandlerFunc {
 // store.Config: the SMTP password goes in through this struct but never comes
 // back out of it.
 type adminConfig struct {
+	SiteTitle     string             `json:"site_title"`
 	DefaultDomain string             `json:"default_domain"`
 	AllowedUsers  []string           `json:"allowed_users"`
 	Admins        []string           `json:"admins"`
@@ -1025,6 +1026,7 @@ type adminSMTP struct {
 // viewOf builds the response shape, with the password reduced to a flag.
 func viewOf(c store.Config) adminConfig {
 	return adminConfig{
+		SiteTitle:     c.SiteTitle,
 		DefaultDomain: c.DefaultDomain,
 		AllowedUsers:  c.AllowedUsers,
 		Admins:        c.Admins,
@@ -1054,6 +1056,7 @@ func viewOf(c store.Config) adminConfig {
 // existing SMTP password over unless the request replaces or clears it.
 func merge(in adminConfig, current store.Config) store.Config {
 	out := store.Config{
+		SiteTitle:     in.SiteTitle,
 		DefaultDomain: in.DefaultDomain,
 		AllowedUsers:  in.AllowedUsers,
 		Admins:        in.Admins,

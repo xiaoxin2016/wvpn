@@ -35,6 +35,11 @@ type Category struct {
 type Portal struct {
 	// Name is shown in the header and the document title.
 	Name string
+	// Title, when set and non-empty, replaces Name; it is read on every page
+	// load, so the site title set in the admin console applies at once.
+	Title func() string
+	// Version is the build's version, shown at the foot of the page.
+	Version string
 	// Categories are curated links, used when Bookmarks is nil.
 	Categories []Category
 	// Bookmarks, when set, is consulted on every page load, so edits made in
@@ -92,6 +97,7 @@ type portalData struct {
 	Admin      bool
 	SignedIn   bool
 	URLMode    string
+	Version    string
 	Categories []portalCategory
 }
 
@@ -99,7 +105,12 @@ func (h *Handler) servePortal(w http.ResponseWriter, r *http.Request) {
 	// Bookmarks are addresses the browser will follow, so they carry the
 	// scheme the browser is using.
 	codec := h.codecSecure(h.isSecure(r))
-	data := portalData{Name: h.opts.Portal.Name, URLMode: codec.Name()}
+	data := portalData{Name: h.opts.Portal.Name, URLMode: codec.Name(), Version: h.opts.Portal.Version}
+	if t := h.opts.Portal.Title; t != nil {
+		if s := t(); s != "" {
+			data.Name = s
+		}
+	}
 	if data.Name == "" {
 		data.Name = "WebVPN"
 	}

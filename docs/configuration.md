@@ -38,7 +38,7 @@
 | `-smtp-allow-plaintext-auth` | `false` | 允许在未加密连接上发送 SMTP 账号密码 |
 | `-smtp-helo` | — | EHLO 名称，部分中继拒绝默认值 |
 | `-smtp-implicit-tls` | `false` | 直接 TLS（465）而非 STARTTLS（587） |
-| `-name` | `WebVPN` | 门户标题 |
+| `-name` | `WebVPN` | 门户标题；管理后台「站点标题」填写后以后台为准，即时生效（登录页不显示） |
 | `-bookmarks` | — | 书签 JSON 文件，仅在首次启动（策略文件中还没有书签时）导入一次，之后由管理后台接管 |
 | `-trust-proxy-headers` | `false` | 无条件相信 `X-Real-IP` / `X-Forwarded-For`；来自**环回地址**的连接无论该参数如何都会读这两个头（本机 nginx 反代即属此列） |
 

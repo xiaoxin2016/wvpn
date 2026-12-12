@@ -21,6 +21,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/xiaoxin2016/wvpn/internal/secret"
 )
@@ -28,6 +30,9 @@ import (
 // Config is the whole persisted configuration. The JSON shape is flat and
 // additive, so a file written by an older build still loads.
 type Config struct {
+	// SiteTitle is the name at the top left of the portal; empty means the
+	// -name flag.
+	SiteTitle string `json:"site_title,omitempty"`
 	// DefaultDomain is appended when a user types only the local part of an
 	// address, e.g. "test.com" turns "alice" into "alice@test.com".
 	DefaultDomain string `json:"default_domain"`
@@ -408,6 +413,7 @@ func LoadSealedStore(path string, def Config, key []byte) (*Store, error) {
 }
 
 func normalizeConfig(c Config) Config {
+	c.SiteTitle = strings.TrimSpace(c.SiteTitle)
 	c.DefaultDomain = strings.ToLower(strings.Trim(strings.TrimSpace(c.DefaultDomain), "@"))
 	c.AllowedUsers = cleanPatterns(c.AllowedUsers)
 	c.Admins = cleanPatterns(c.Admins)
@@ -564,8 +570,19 @@ func (s *Store) Set(c Config) error {
 	return s.save()
 }
 
+// MaxSiteTitle is the longest site title, in characters.
+const MaxSiteTitle = 40
+
 // Validate reports the first problem with a configuration.
 func Validate(c Config) error {
+	if n := utf8.RuneCountInString(c.SiteTitle); n > MaxSiteTitle {
+		return fmt.Errorf("站点标题最多 %d 个字符", MaxSiteTitle)
+	}
+	for _, r := range c.SiteTitle {
+		if unicode.IsControl(r) || r == utf8.RuneError {
+			return fmt.Errorf("站点标题不能包含控制字符")
+		}
+	}
 	if c.DefaultDomain != "" && !domainRe.MatchString(c.DefaultDomain) {
 		return fmt.Errorf("%q 不是合法的域名", c.DefaultDomain)
 	}

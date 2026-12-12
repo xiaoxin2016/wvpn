@@ -173,6 +173,22 @@
 
 <main>
   <section>
+    <h2>站点标题</h2>
+    <p class="hint">门户页左上角与浏览器标签页上显示的名称。登录页不显示它。</p>
+    <div class="grid two">
+      <div>
+        <label for="site-title">标题</label>
+        <input id="site-title" type="text" maxlength="40" placeholder="WebVPN" autocomplete="off">
+        <p class="sub">最多 40 个字符。留空使用启动参数 <code>-name</code>（默认 WebVPN）。</p>
+      </div>
+    </div>
+    <div class="actions">
+      <button class="primary" id="save-title">保存</button>
+      <span class="msg" id="title-msg" role="status" aria-live="polite"></span>
+    </div>
+  </section>
+
+  <section>
     <h2>网关地址</h2>
     <p class="hint">决定目标站点在浏览器里长什么样。改动立即生效，但<strong>切换模式后需要重新登录</strong>（会话 Cookie 的作用域随之变化）。</p>
 
@@ -511,7 +527,7 @@
 
   // The API round-trips the whole configuration, so every section saves on top
   // of the last known state instead of blanking the fields it does not show.
-  const EMPTY = {default_domain:"", allowed_users:[], admins:[],
+  const EMPTY = {site_title:"",default_domain:"", allowed_users:[], admins:[],
                  gateway:{url_mode:"plain", base_domain:"", host:"", public_port:"", public_scheme:"auto"},
                  tls:{cert:"", key:"", clear:false, key_set:false},
                  access:{mode:"off", sites:[]},
@@ -575,6 +591,7 @@
     $("smtp-insecure").checked = !!cfg.smtp.insecure_skip_verify;
     $("pass-hint").textContent = cfg.smtp.password_set ? "已保存密码，留空表示不修改。" : "尚未配置密码。";
     $("clear-pass").hidden = !cfg.smtp.password_set;
+    $("site-title").value = cfg.site_title || "";
     $("domain").value  = cfg.default_domain || "";
     $("allowed").value = (cfg.allowed_users || []).join("\n");
     $("admins").value  = (cfg.admins || []).join("\n");
@@ -618,6 +635,10 @@
     setTimeout(() => say(msgEl, ""), 2500);
     return true;
   }
+
+  $("save-title").addEventListener("click", () => save($("save-title"), $("title-msg"), {
+    site_title: $("site-title").value.trim()
+  }));
 
   $("save-login").addEventListener("click", () => save($("save-login"), $("login-msg"), {
     default_domain: $("domain").value.trim(),

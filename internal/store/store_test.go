@@ -118,6 +118,8 @@ func TestValidation(t *testing.T) {
 		{"cidr", Config{Access: Access{Mode: AccessDenylist, Sites: []string{"10.0.0.0/64"}}}},
 		{"empty allowlist", Config{Access: Access{Mode: AccessAllowlist}}},
 		{"bookmark scheme", Config{Bookmarks: []Group{{Name: "g", Items: []Bookmark{{Name: "x", URL: "ftp://a.test/"}}}}}},
+		{"long title", Config{SiteTitle: strings.Repeat("长", MaxSiteTitle+1)}},
+		{"title control", Config{SiteTitle: "a\nb"}},
 	}
 	for _, tc := range bad {
 		if err := s.Set(tc.cfg); err == nil {
@@ -130,6 +132,13 @@ func TestValidation(t *testing.T) {
 	}
 	if err := s.Set(ok); err != nil {
 		t.Fatalf("valid config rejected: %v", err)
+	}
+	ok.SiteTitle = "  " + strings.Repeat("长", MaxSiteTitle) + " "
+	if err := s.Set(ok); err != nil {
+		t.Fatalf("a 40-character title rejected: %v", err)
+	}
+	if got := s.Get().SiteTitle; got != strings.Repeat("长", MaxSiteTitle) {
+		t.Errorf("title = %q, want it trimmed", got)
 	}
 }
 

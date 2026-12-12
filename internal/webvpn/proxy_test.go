@@ -273,6 +273,31 @@ func TestPortalRenders(t *testing.T) {
 	}
 }
 
+func TestPortalTitleAndVersion(t *testing.T) {
+	title := ""
+	gw, client := gatewayFor(t, Options{Portal: Portal{
+		Name:    "WebVPN",
+		Title:   func() string { return title },
+		Version: "v9.8.7",
+	}})
+	_, body := get(t, client, gw.URL+"/", nil)
+	if !strings.Contains(body, "<title>WebVPN</title>") {
+		t.Error("with no site title the -name value is not used")
+	}
+	if !strings.Contains(body, "<footer>v9.8.7</footer>") {
+		t.Errorf("footer does not show the version alone:\n%s", body)
+	}
+	if strings.Contains(body, "URL 编码模式") {
+		t.Error("the footer still describes the URL mode")
+	}
+	// The title is read on each load: a change in the console applies at once.
+	title = "<财务门户>"
+	_, body = get(t, client, gw.URL+"/", nil)
+	if !strings.Contains(body, "<title>&lt;财务门户&gt;</title>") || strings.Contains(body, "<财务门户>") {
+		t.Error("the site title is not shown, or not escaped")
+	}
+}
+
 func TestShimIsServed(t *testing.T) {
 	gw, client := gatewayFor(t, Options{})
 	resp, body := get(t, client, gw.URL+shimPath, nil)
