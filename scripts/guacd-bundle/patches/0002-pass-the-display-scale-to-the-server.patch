@@ -1,0 +1,118 @@
+# Pass the display's scale to the RDP server.
+#
+# guacd turns the "dpi" parameter into a pixel size only: the desktop is as
+# many pixels as the browser's screen has, but Windows is never told the
+# screen is dense, so it draws everything at 100% and it all comes out half
+# size on a HiDPI screen. RDP has fields for exactly this — desktopScaleFactor
+# and deviceScaleFactor, in the client core data at connect time and in each
+# display-control monitor layout on resize — which guacd leaves at 0, meaning
+# "unset". Fill them from the resolution: 96 DPI is 100%, 192 DPI is 200%.
+
+diff -ru a/src/protocols/rdp/channels/disp.c b/src/protocols/rdp/channels/disp.c
+--- a/src/protocols/rdp/channels/disp.c	2026-12-12 11:36:25.044932488 +0000
++++ b/src/protocols/rdp/channels/disp.c	2026-12-12 11:36:40.302190592 +0000
+@@ -231,8 +231,8 @@
+             .PhysicalWidth = 0,
+             .PhysicalHeight = 0,
+             .Orientation = 0,
+-            .DesktopScaleFactor = 0,
+-            .DeviceScaleFactor = 0
++            .DesktopScaleFactor = guac_rdp_desktop_scale_factor(settings->resolution),
++            .DeviceScaleFactor = guac_rdp_device_scale_factor(settings->resolution)
+         }};
+ 
+         /* Send display update notification if display channel is connected */
+diff -ru a/src/protocols/rdp/settings.c b/src/protocols/rdp/settings.c
+--- a/src/protocols/rdp/settings.c	2026-12-12 11:36:25.045344479 +0000
++++ b/src/protocols/rdp/settings.c	2026-12-12 11:36:40.301938095 +0000
+@@ -1500,6 +1500,34 @@
+ #endif
+ }
+ 
++int guac_rdp_desktop_scale_factor(int resolution) {
++
++    int scale = (resolution * 100 + 48) / 96;
++
++    if (scale < 100)
++        return 100;
++
++    if (scale > 500)
++        return 500;
++
++    return scale;
++
++}
++
++int guac_rdp_device_scale_factor(int resolution) {
++
++    int scale = guac_rdp_desktop_scale_factor(resolution);
++
++    if (scale < 120)
++        return 100;
++
++    if (scale < 160)
++        return 140;
++
++    return 180;
++
++}
++
+ void guac_rdp_push_settings(guac_client* client,
+         guac_rdp_settings* guac_settings, freerdp* rdp) {
+ 
+@@ -1519,6 +1547,10 @@
+ 
+     freerdp_settings_set_uint32(rdp_settings, FreeRDP_DesktopWidth, guac_settings->width);
+     freerdp_settings_set_uint32(rdp_settings, FreeRDP_DesktopHeight, guac_settings->height);
++    freerdp_settings_set_uint32(rdp_settings, FreeRDP_DesktopScaleFactor,
++            guac_rdp_desktop_scale_factor(guac_settings->resolution));
++    freerdp_settings_set_uint32(rdp_settings, FreeRDP_DeviceScaleFactor,
++            guac_rdp_device_scale_factor(guac_settings->resolution));
+     freerdp_settings_set_uint32(rdp_settings, FreeRDP_ColorDepth, guac_settings->color_depth);
+     freerdp_settings_set_string(rdp_settings, FreeRDP_AlternateShell, guac_strdup(guac_settings->initial_program));
+     freerdp_settings_set_uint32(rdp_settings, FreeRDP_KeyboardLayout, guac_settings->server_layout->freerdp_keyboard_layout);
+@@ -1755,6 +1787,10 @@
+     rdp_settings->ColorDepth = guac_settings->color_depth;
+     rdp_settings->DesktopWidth = guac_settings->width;
+     rdp_settings->DesktopHeight = guac_settings->height;
++    rdp_settings->DesktopScaleFactor =
++        guac_rdp_desktop_scale_factor(guac_settings->resolution);
++    rdp_settings->DeviceScaleFactor =
++        guac_rdp_device_scale_factor(guac_settings->resolution);
+     rdp_settings->AlternateShell = guac_strdup(guac_settings->initial_program);
+     rdp_settings->KeyboardLayout = guac_settings->server_layout->freerdp_keyboard_layout;
+ 
+diff -ru a/src/protocols/rdp/settings.h b/src/protocols/rdp/settings.h
+--- a/src/protocols/rdp/settings.h	2026-12-12 11:36:25.044341760 +0000
++++ b/src/protocols/rdp/settings.h	2026-12-12 11:36:40.301259103 +0000
+@@ -766,5 +766,30 @@
+  */
+ int guac_rdp_get_depth(freerdp* rdp);
+ 
++/**
++ * Returns the desktop scale factor, in percent, that RDP should ask the
++ * server to apply for the given resolution: 100 at 96 DPI, 200 at 192 DPI,
++ * limited to the 100-500 range RDP allows.
++ *
++ * @param resolution
++ *     The resolution of the display, in DPI.
++ *
++ * @return
++ *     The desktop scale factor, in percent.
++ */
++int guac_rdp_desktop_scale_factor(int resolution);
++
++/**
++ * Returns the device scale factor, in percent, that goes with the desktop
++ * scale factor for the given resolution. RDP allows only 100, 140 and 180.
++ *
++ * @param resolution
++ *     The resolution of the display, in DPI.
++ *
++ * @return
++ *     The device scale factor, in percent.
++ */
++int guac_rdp_device_scale_factor(int resolution);
++
+ #endif
+ 

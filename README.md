@@ -21,7 +21,7 @@
 - 按站点附加请求头（如访问 `test.corp.com` 时加 `test-env: dev`），在后台配置，即时生效。
 - Passkey 登录（子域名模式）：每台设备一个、可加备注，每次增删都需一个绑定该操作的邮件验证码；配置后只能用 Passkey 登录，必要时由运维掌握的 magic word 退回邮箱验证码。
 - 远程桌面（WebRDP）：门户地址栏选 `rdp` 直连，或使用管理员预置的桌面；基于 guacd / FreeRDP，linux_amd64 版内置编译好的 guacd，由网关自己拉起，随网关退出。可调显示效果与键盘布局，纯文本剪贴板按桌面限定方向，提供 Ctrl+Alt+Del 等组合键与全屏键盘锁定。
-- Passkey 文件、SMTP 密码与 TLS 私钥以 AES-256-GCM 加密落盘。
+- Passkey 文件、SMTP 密码、TLS 私钥与配置中的用户名单以 AES-256-GCM 加密落盘。
 
 ## 部署
 

@@ -89,7 +89,7 @@
     [/authentication failure|login failed|invalid credentials/i, "用户名或密码不正确。"],
     [/ssl\/tls connection failed|certificate/i, "远程主机的证书不受信任（可能是自签证书）。请联系管理员为这台主机开启「忽略服务器证书」。"],
     [/security negotiation failed|wrong security type|refused connection/i, "安全模式不匹配：远程主机不支持所选的安全模式（如 NLA）。请联系管理员调整。"],
-    [/unable to connect|connection refused|could not resolve|unreachable/i, "无法连接到远程主机：地址不对、主机未开机，或 3389 端口未开放。"],
+    [/unable to connect|connection refused|could not resolve|unreachable/i, "无法连接到远程主机：地址不对、主机未开机，或 " + (cfg.port || "3389") + " 端口未开放。"],
     [/server closed|disconnected/i, "远程主机关闭了连接。"],
     [/logged off|log ?off/i, "已在远程桌面里注销。"],
   ];

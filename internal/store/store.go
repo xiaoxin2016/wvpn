@@ -343,12 +343,21 @@ type Store struct {
 	headers []headerRule
 	// key seals the configuration's secrets on disk; nil keeps them plain.
 	key []byte
+	// sealedUsers is whether loading found the user lists in plain text and
+	// sealed them.
+	sealedUsers bool
 }
+
+// SealedUsersOnLoad reports whether the file's user lists were found in plain
+// text and sealed when it was loaded: expected once, after an upgrade, and a
+// sign of tampering at any other time.
+func (s *Store) SealedUsersOnLoad() bool { return s.sealedUsers }
 
 // The configuration's secrets: the SMTP password and the TLS private key. On
 // disk each is sealed with the data key and bound to its field, so a sealed
-// value moved to the other field does not open; everything else in the file
-// stays readable and editable by hand.
+// value moved to the other field does not open. The user lists are sealed as
+// well (sealfields.go); everything else in the file stays readable and
+// editable by hand.
 const (
 	aadSMTPPassword = "webvpn-config:smtp.password"
 	aadTLSKey       = "webvpn-config:tls.key"
@@ -364,6 +373,9 @@ func ConfigSealed(path string) bool {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return false
+	}
+	if hasSealedUserFields(data) {
+		return true
 	}
 	var c Config
 	if json.Unmarshal(data, &c) != nil {
@@ -385,11 +397,16 @@ func LoadSealedStore(path string, def Config, key []byte) (*Store, error) {
 	data, err := os.ReadFile(path)
 	switch {
 	case err == nil:
+		data, plainUsers, err := openUserFields(data, key)
+		if err != nil {
+			return nil, fmt.Errorf("store: %s: %w", path, err)
+		}
 		var cfg Config
 		if err := json.Unmarshal(data, &cfg); err != nil {
 			return nil, fmt.Errorf("store: parsing %s: %w", path, err)
 		}
-		plain := (cfg.SMTP.Password != "" && !secret.IsSealed(cfg.SMTP.Password)) ||
+		plain := plainUsers ||
+			(cfg.SMTP.Password != "" && !secret.IsSealed(cfg.SMTP.Password)) ||
 			(cfg.TLS.Key != "" && !secret.IsSealed(cfg.TLS.Key))
 		if err := s.openSecrets(&cfg); err != nil {
 			return nil, fmt.Errorf("store: %s: %w", path, err)
@@ -399,6 +416,7 @@ func LoadSealedStore(path string, def Config, key []byte) (*Store, error) {
 			if err := s.save(); err != nil {
 				return nil, fmt.Errorf("store: sealing the secrets in %s: %w", path, err)
 			}
+			s.sealedUsers = plainUsers
 		}
 	case errors.Is(err, os.ErrNotExist):
 		if path != "" {
@@ -762,6 +780,11 @@ func (s *Store) save() error {
 	data, err := json.MarshalIndent(out, "", "  ")
 	if err != nil {
 		return err
+	}
+	if s.key != nil {
+		if data, err = sealUserFields(data, s.key); err != nil {
+			return err
+		}
 	}
 	data = append(data, '\n')
 	if dir := filepath.Dir(s.path); dir != "" {

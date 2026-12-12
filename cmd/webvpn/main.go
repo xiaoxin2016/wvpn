@@ -207,6 +207,9 @@ func run(c config, logger *log.Logger) error {
 	if err != nil {
 		return err
 	}
+	if cfg.SealedUsersOnLoad() {
+		logger.Printf("warning: the user lists in %s were in plain text and are now sealed; expected once after upgrading — at any other time the file has been replaced by hand", c.configPath)
+	}
 	if err := seedBookmarks(cfg, c.resource, logger); err != nil {
 		return err
 	}

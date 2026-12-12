@@ -22,6 +22,7 @@ internal/rdp/tunnel.go      与 guacd 握手（参数由网关决定）与双向
 internal/rdp/handler.go     远程桌面接口：连接卡片数据、凭据票据、会话页、WebSocket 隧道、权限复查与审计
 internal/rdp/assets/        会话页、门户连接卡片（connect.js）、guacamole-common-js（由 scripts/ 从 Apache 签名源码构建）
 internal/store/rdp.go       预置桌面与直连设置的存储、校验，地址解析
+internal/store/sealfields.go 配置中用户名单的整字段加密（绑定字段名与桌面 ID，拒绝密文与明文混放）
 scripts/vendor-guacamole-common-js.sh  从 Apache Guacamole 签名源码包构建 guacamole-common.js
 scripts/build-guacd-bundle.sh  在 AlmaLinux 8 容器里构建内置 guacd（FreeRDP 取自 SRPM 并带 RHEL 补丁），输出 internal/rdp/bundle/
 internal/auth/passkey_auth.go  Passkey 注册与登录（go-webauthn）、仅 Passkey 规则、magic word 退回邮箱验证码、每次增删绑定单个操作的邮件验证码
@@ -92,7 +93,7 @@ Passkey（软件认证器跑完整注册与登录、伪造签名/重放挑战/�
 Cookie 重定域、Referer/Origin 翻译、会话 Cookie 剥离、站点清单拦截）、
 登录全流程（含错误码、单次使用、限流、越权与跨站 POST 拒绝）、
 登录页不泄露产品名与默认域、配置持久化与校验、
-静态数据加密（Passkey 文件与 SMTP 密码 / TLS 私钥落盘为密文、明文文件就地加密、换密钥 / 改字节 / 两字段互换一律拒绝加载）、
+静态数据加密（Passkey 文件、SMTP 密码 / TLS 私钥与用户名单落盘为密文、明文文件就地加密、换密钥 / 改字节 / 两字段互换 / 名单挪到别的字段或别的桌面 / 密文名单旁混入明文名单一律拒绝加载）、
 远程桌面（假 guacd 跑完整握手与转发：凭据只进握手、磁盘映射等一律关闭、四种剪贴板方向在两个方向上的过滤、
 浏览器的文件与管道指令被丢弃、Guacamole 协议的字符计长与截断/畸形输入、票据绑定账号且只能用一次、Origin 校验、
 密码不进日志、退出登录与失去权限即断开、直连受访问策略与后台开关约束；内置 guacd 的解压、校验与重新解压，

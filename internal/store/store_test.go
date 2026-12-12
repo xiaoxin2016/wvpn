@@ -487,3 +487,100 @@ func TestConfigSecretsAreSealed(t *testing.T) {
 		t.Error("a sealed value opened in the other field")
 	}
 }
+
+func TestUserListsAreSealed(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "cfg.json")
+	key := bytes.Repeat([]byte{9}, secret.KeySize)
+
+	// A file from before: every list in plain text, sealed in place on load.
+	plain, _ := json.Marshal(Config{DefaultDomain: "corp.test",
+		AllowedUsers: []string{"alice@corp.test", "*@ops.corp.test"},
+		Admins:       []string{"root@corp.test"},
+		SMTP:         SMTP{Addr: "mail.corp.test:25", From: "vpn-sender@corp.test", Username: "smtp-login"},
+		RDP: []RDPTarget{
+			{ID: "fin", Name: "财务", Host: "fin.corp.test", Users: []string{"carol@corp.test"}},
+			{ID: "ops", Name: "运维", Host: "ops.corp.test", Users: []string{"dave@corp.test"}},
+		}})
+	if err := os.WriteFile(path, plain, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := LoadSealedStore(path, Config{}, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := s.Get()
+	if len(got.AllowedUsers) != 2 || got.Admins[0] != "root@corp.test" || got.SMTP.Username != "smtp-login" ||
+		got.SMTP.From != "vpn-sender@corp.test" || got.RDP[0].Users[0] != "carol@corp.test" || got.RDP[1].Users[0] != "dave@corp.test" {
+		t.Fatalf("the lists are not available in memory: %+v", got)
+	}
+	disk, _ := os.ReadFile(path)
+	for _, who := range []string{"alice@", "*@ops.corp.test", "root@", "carol@", "dave@", "smtp-login", "vpn-sender@"} {
+		if strings.Contains(string(disk), who) {
+			t.Errorf("%q is still plain on disk", who)
+		}
+	}
+	if !s.SealedUsersOnLoad() {
+		t.Error("sealing the lists in place was not reported")
+	}
+	// What is not about people stays readable.
+	for _, want := range []string{"mail.corp.test:25", "fin.corp.test", "\"财务\"", "corp.test"} {
+		if !strings.Contains(string(disk), want) {
+			t.Errorf("%q should stay readable on disk:\n%s", want, disk)
+		}
+	}
+	if !ConfigSealed(path) {
+		t.Error("a file with sealed lists does not count as sealed")
+	}
+
+	// A list changed in the console is written sealed and reads back.
+	c := s.Get()
+	c.Admins = append(c.Admins, "erin@corp.test")
+	if err := s.Set(c); err != nil {
+		t.Fatal(err)
+	}
+	disk, _ = os.ReadFile(path)
+	if strings.Contains(string(disk), "erin@") {
+		t.Fatal("an administrator added in the console was written in plain text")
+	}
+	again, err := LoadSealedStore(path, Config{}, key)
+	if err != nil || len(again.Get().Admins) != 2 {
+		t.Fatalf("reload: %v %v", err, again)
+	}
+	if again.SealedUsersOnLoad() {
+		t.Error("a file already sealed was reported as sealed on load")
+	}
+
+	// Without the key, or with another, it does not load.
+	if _, err := LoadStore(path, Config{}); err == nil {
+		t.Error("sealed lists loaded without a key")
+	}
+	if _, err := LoadSealedStore(path, Config{}, bytes.Repeat([]byte{8}, secret.KeySize)); err == nil {
+		t.Error("sealed lists opened with another key")
+	}
+
+	// A sealed list moved to another field, or one desktop's users moved to
+	// another desktop, does not open.
+	tamper := func(name string, f func(raw map[string]any)) {
+		t.Helper()
+		var raw map[string]any
+		if err := json.Unmarshal(disk, &raw); err != nil {
+			t.Fatal(err)
+		}
+		f(raw)
+		b, _ := json.Marshal(raw)
+		os.WriteFile(path, b, 0o600)
+		if _, err := LoadSealedStore(path, Config{}, key); err == nil {
+			t.Errorf("%s: loaded", name)
+		}
+	}
+	tamper("allowed users as admins", func(raw map[string]any) { raw["admins"] = raw["allowed_users"] })
+	tamper("desktop users swapped", func(raw map[string]any) {
+		rdp := raw["rdp"].([]any)
+		a, b := rdp[0].(map[string]any), rdp[1].(map[string]any)
+		a["users"], b["users"] = b["users"], a["users"]
+	})
+	tamper("a list put back in plain text next to sealed ones", func(raw map[string]any) {
+		raw["admins"] = []string{"mallory@corp.test"}
+	})
+}
