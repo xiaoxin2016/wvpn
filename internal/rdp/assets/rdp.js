@@ -61,9 +61,18 @@
     mouse.onEach(["mousedown", "mouseup", "mousemove"], (e) => {
       if (connected) client.sendMouseState(e.state, true);
     });
+    // One pointer: the browser's own, drawn with the remote cursor's image.
+    // Guacamole also has a cursor of its own, drawn into the desktop, which it
+    // turns on whenever guacd reports where the pointer is (as it does when a
+    // session starts); it only follows the mouse while events reach it, so it
+    // was left behind as a second, stray pointer. It stays off, unless the
+    // browser cannot take a custom cursor.
+    const showCursor = display.showCursor;
+    display.showCursor = (shown) => showCursor(softCursor && shown !== false);
     display.showCursor(false);
     display.oncursor = (canvas, x, y) => {
-      if (!mouse.setCursor(canvas, x, y)) display.showCursor(true);
+      pointer = {canvas, x, y};
+      applyPointer();
     };
 
     keyboard = new Guacamole.Keyboard(host);
@@ -110,6 +119,43 @@
     return msg ? text + "（" + msg + "）" : text;
   }
 
+  // The remote cursor's image is in the remote desktop's pixels. As a CSS
+  // cursor it is sized in CSS pixels, so it is scaled like the desktop is:
+  // on a 2x screen a 64-pixel Windows pointer at 200% becomes 32 CSS pixels,
+  // drawn from all 64 device pixels, rather than twice the desktop's size.
+  let pointer = null, softCursor = false;
+  function applyPointer() {
+    if (!client || !pointer) return;
+    const display = client.getDisplay();
+    const el = display.getElement();
+    const s = display.getScale() || 1;
+    const {canvas, x, y} = pointer;
+    const hx = Math.round(x * s), hy = Math.round(y * s);
+    // A pointer drawn at the scaled size, for a browser without image-set.
+    const small = document.createElement("canvas");
+    small.width = Math.max(1, Math.round(canvas.width * s));
+    small.height = Math.max(1, Math.round(canvas.height * s));
+    const g = small.getContext("2d");
+    g.imageSmoothingQuality = "high";
+    g.drawImage(canvas, 0, 0, small.width, small.height);
+    el.style.cursor = "";
+    el.style.cursor = "url(" + small.toDataURL("image/png") + ") " + hx + " " + hy + ", auto";
+    if (s !== 1) {
+      // The full image at its density: sharp on a HiDPI screen. A browser that
+      // does not understand one of these keeps the value before it.
+      const url = canvas.toDataURL("image/png"), res = +(1 / s).toFixed(4);
+      for (const fn of ["-webkit-image-set", "image-set"]) {
+        el.style.cursor = fn + "(url(" + url + ") " + res + "x) " + hx + " " + hy + ", auto";
+      }
+    }
+    if (!el.style.cursor) {
+      // No custom cursors at all: fall back to Guacamole's own, alone.
+      softCursor = true;
+      display.showCursor(true);
+      el.style.cursor = "none";
+    }
+  }
+
   // layout fits the desktop to the window.
   function layout() {
     if (!client) return;
@@ -119,7 +165,9 @@
     let scale = 1;
     if (auto) scale = 1 / factor;
     else if (fit) scale = Math.min(window.innerWidth / w, window.innerHeight / h, 1);
+    const rescaled = display.getScale() !== scale;
     display.scale(scale);
+    if (rescaled) applyPointer();
     const host = $("display");
     const sw = w * scale, sh = h * scale;
     host.style.width = sw + "px";
