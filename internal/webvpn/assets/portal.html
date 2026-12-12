@@ -47,9 +47,7 @@
     border:1px solid rgba(255,255,255,.28); color:#fff; transition:background .15s;
   }
   .bar a.btn:hover{background:rgba(255,255,255,.14)}
-  .hero{max-width:1040px; margin:0 auto; padding:26px 22px 0; text-align:center}
-  .hero h1{margin:0 0 6px; font-size:23px; font-weight:640; letter-spacing:-.02em}
-  .hero p{margin:0 0 22px; opacity:.8; font-size:13.5px}
+  .hero{max-width:1040px; margin:0 auto; padding:22px 22px 0; text-align:center}
   form.jump{
     display:flex; align-items:stretch; gap:0; max-width:720px; margin:0 auto;
     background:var(--card); border-radius:12px; padding:5px;
@@ -122,8 +120,6 @@
     {{if .SignedIn}}<a class="btn" href="/logout">退出</a>{{end}}
   </div>
   <div class="hero">
-    <h1>访问内部站点</h1>
-    <p>输入地址即可通过网关访问，支持 http 与 https{{if .RDP}}，也可以选 rdp 打开远程桌面{{end}}，可带端口。站点在新标签页中打开，门户保持不动。</p>
     <form class="jump" action="/_wv/go" method="get" id="jump" target="_blank">
       <select id="scheme" aria-label="协议">
         <option value="https">https</option>
