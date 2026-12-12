@@ -21,6 +21,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/xiaoxin2016/wvpn/internal/secret"
 )
@@ -28,6 +30,9 @@ import (
 // Config is the whole persisted configuration. The JSON shape is flat and
 // additive, so a file written by an older build still loads.
 type Config struct {
+	// SiteTitle is the name at the top left of the portal; empty means the
+	// -name flag.
+	SiteTitle string `json:"site_title,omitempty"`
 	// DefaultDomain is appended when a user types only the local part of an
 	// address, e.g. "test.com" turns "alice" into "alice@test.com".
 	DefaultDomain string `json:"default_domain"`
@@ -338,12 +343,21 @@ type Store struct {
 	headers []headerRule
 	// key seals the configuration's secrets on disk; nil keeps them plain.
 	key []byte
+	// sealedUsers is whether loading found the user lists in plain text and
+	// sealed them.
+	sealedUsers bool
 }
+
+// SealedUsersOnLoad reports whether the file's user lists were found in plain
+// text and sealed when it was loaded: expected once, after an upgrade, and a
+// sign of tampering at any other time.
+func (s *Store) SealedUsersOnLoad() bool { return s.sealedUsers }
 
 // The configuration's secrets: the SMTP password and the TLS private key. On
 // disk each is sealed with the data key and bound to its field, so a sealed
-// value moved to the other field does not open; everything else in the file
-// stays readable and editable by hand.
+// value moved to the other field does not open. The user lists are sealed as
+// well (sealfields.go); everything else in the file stays readable and
+// editable by hand.
 const (
 	aadSMTPPassword = "webvpn-config:smtp.password"
 	aadTLSKey       = "webvpn-config:tls.key"
@@ -359,6 +373,9 @@ func ConfigSealed(path string) bool {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return false
+	}
+	if hasSealedUserFields(data) {
+		return true
 	}
 	var c Config
 	if json.Unmarshal(data, &c) != nil {
@@ -380,11 +397,16 @@ func LoadSealedStore(path string, def Config, key []byte) (*Store, error) {
 	data, err := os.ReadFile(path)
 	switch {
 	case err == nil:
+		data, plainUsers, err := openUserFields(data, key)
+		if err != nil {
+			return nil, fmt.Errorf("store: %s: %w", path, err)
+		}
 		var cfg Config
 		if err := json.Unmarshal(data, &cfg); err != nil {
 			return nil, fmt.Errorf("store: parsing %s: %w", path, err)
 		}
-		plain := (cfg.SMTP.Password != "" && !secret.IsSealed(cfg.SMTP.Password)) ||
+		plain := plainUsers ||
+			(cfg.SMTP.Password != "" && !secret.IsSealed(cfg.SMTP.Password)) ||
 			(cfg.TLS.Key != "" && !secret.IsSealed(cfg.TLS.Key))
 		if err := s.openSecrets(&cfg); err != nil {
 			return nil, fmt.Errorf("store: %s: %w", path, err)
@@ -394,6 +416,7 @@ func LoadSealedStore(path string, def Config, key []byte) (*Store, error) {
 			if err := s.save(); err != nil {
 				return nil, fmt.Errorf("store: sealing the secrets in %s: %w", path, err)
 			}
+			s.sealedUsers = plainUsers
 		}
 	case errors.Is(err, os.ErrNotExist):
 		if path != "" {
@@ -408,6 +431,7 @@ func LoadSealedStore(path string, def Config, key []byte) (*Store, error) {
 }
 
 func normalizeConfig(c Config) Config {
+	c.SiteTitle = strings.TrimSpace(c.SiteTitle)
 	c.DefaultDomain = strings.ToLower(strings.Trim(strings.TrimSpace(c.DefaultDomain), "@"))
 	c.AllowedUsers = cleanPatterns(c.AllowedUsers)
 	c.Admins = cleanPatterns(c.Admins)
@@ -564,8 +588,19 @@ func (s *Store) Set(c Config) error {
 	return s.save()
 }
 
+// MaxSiteTitle is the longest site title, in characters.
+const MaxSiteTitle = 40
+
 // Validate reports the first problem with a configuration.
 func Validate(c Config) error {
+	if n := utf8.RuneCountInString(c.SiteTitle); n > MaxSiteTitle {
+		return fmt.Errorf("站点标题最多 %d 个字符", MaxSiteTitle)
+	}
+	for _, r := range c.SiteTitle {
+		if unicode.IsControl(r) || r == utf8.RuneError {
+			return fmt.Errorf("站点标题不能包含控制字符")
+		}
+	}
 	if c.DefaultDomain != "" && !domainRe.MatchString(c.DefaultDomain) {
 		return fmt.Errorf("%q 不是合法的域名", c.DefaultDomain)
 	}
@@ -745,6 +780,11 @@ func (s *Store) save() error {
 	data, err := json.MarshalIndent(out, "", "  ")
 	if err != nil {
 		return err
+	}
+	if s.key != nil {
+		if data, err = sealUserFields(data, s.key); err != nil {
+			return err
+		}
 	}
 	data = append(data, '\n')
 	if dir := filepath.Dir(s.path); dir != "" {

@@ -173,8 +173,9 @@ func (h *Handler) servePage(w http.ResponseWriter, r *http.Request) {
 		data.Error = "这个连接已经失效。请回到门户，重新打开远程桌面。"
 	} else {
 		data.Name = t.Name
+		_, port, _ := net.SplitHostPort(t.Address())
 		cfg, _ := json.Marshal(map[string]any{
-			"ticket": id, "name": t.Name, "copy": t.AllowsCopy(), "paste": t.AllowsPaste(),
+			"ticket": id, "name": t.Name, "port": port, "copy": t.AllowsCopy(), "paste": t.AllowsPaste(),
 			"auto": p.AutoResize, "scale": p.Scale,
 		})
 		data.Config = string(cfg)

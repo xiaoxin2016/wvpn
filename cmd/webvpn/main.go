@@ -95,7 +95,7 @@ func main() {
 	flag.StringVar(&c.addr, "addr", ":8080", "listen address")
 	flag.StringVar(&c.tlsCert, "tls-cert", "", "TLS certificate file; serves HTTPS when set together with -tls-key")
 	flag.StringVar(&c.tlsKey, "tls-key", "", "TLS private key file")
-	flag.StringVar(&c.portal, "name", "WebVPN", "name shown on the portal page (never on the sign-in page)")
+	flag.StringVar(&c.portal, "name", "WebVPN", "name shown on the portal page (never on the sign-in page) until a site title is set in the admin console")
 	flag.StringVar(&c.resource, "bookmarks", "", "JSON file of portal links, imported once on first run; afterwards the admin console owns them")
 
 	flag.StringVar(&c.urlMode, "url-mode", "", "initial target encoding: plain | wrd | subdomain; the console owns it afterwards")
@@ -207,6 +207,9 @@ func run(c config, logger *log.Logger) error {
 	if err != nil {
 		return err
 	}
+	if cfg.SealedUsersOnLoad() {
+		logger.Printf("warning: the user lists in %s were in plain text and are now sealed; expected once after upgrading — at any other time the file has been replaced by hand", c.configPath)
+	}
 	if err := seedBookmarks(cfg, c.resource, logger); err != nil {
 		return err
 	}
@@ -262,6 +265,8 @@ func run(c config, logger *log.Logger) error {
 		LogHeaders: c.logHeaders,
 		Portal: webvpn.Portal{
 			Name:      c.portal,
+			Title:     func() string { return cfg.Get().SiteTitle },
+			Version:   version,
 			Bookmarks: func() []webvpn.Category { return categories(cfg) },
 		},
 		Logger: logger,

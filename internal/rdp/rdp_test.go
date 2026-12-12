@@ -5,12 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"html"
 	"io"
 	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -593,3 +595,34 @@ func TestParseRDPAddress(t *testing.T) {
 }
 
 func itoa(n int) string { b, _ := json.Marshal(n); return string(b) }
+
+// The session page names the port it connects to, so an unreachable host is
+// reported with its own port rather than RDP's default.
+func TestTheSessionPageKnowsThePort(t *testing.T) {
+	r := newRig(t)
+	for host, want := range map[string]string{"app.corp.test:5200": "5200", "app.corp.test": "3389"} {
+		status, out := r.connect(t, "bob@corp.test", map[string]any{"host": host})
+		if status != http.StatusOK {
+			t.Fatalf("%s: %d %v", host, status, out)
+		}
+		hr, _ := http.NewRequest("GET", r.srv.URL+"/rdp/?ticket="+out["ticket"].(string), nil)
+		hr.Header.Set("X-Test-User", "bob@corp.test")
+		resp, err := http.DefaultClient.Do(hr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		m := regexp.MustCompile(`data-config="([^"]*)"`).FindSubmatch(body)
+		if m == nil {
+			t.Fatalf("%s: no data-config in the page", host)
+		}
+		var cfg map[string]any
+		if err := json.Unmarshal([]byte(html.UnescapeString(string(m[1]))), &cfg); err != nil {
+			t.Fatal(err)
+		}
+		if cfg["port"] != want {
+			t.Errorf("%s: port = %v, want %s", host, cfg["port"], want)
+		}
+	}
+}

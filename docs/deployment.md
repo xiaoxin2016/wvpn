@@ -38,7 +38,7 @@
 
 | 文件 | 内容 | 说明 |
 | --- | --- | --- |
-| `config.json` | 管理后台的全部配置 | SMTP 密码与 TLS 私钥两个字段加密保存，其余明文 |
+| `config.json` | 管理后台的全部配置 | SMTP 密码、TLS 私钥与用户名单（允许登录的账号、管理员、预置桌面的使用账号、发件账号）加密保存，其余明文 |
 | `webvpn-passkeys.json` | 用户的 Passkey | 整个文件加密保存 |
 | 数据密钥 | 上面两处加密用的 AES-256 密钥 | **与数据分开保管、分开备份** |
 | `magic.txt` | magic word | 让配置了 Passkey 的账号退回邮箱验证码登录；不需要这条退路就不放 |
@@ -126,7 +126,7 @@ guacd: guacd[30220]: INFO:	Guacamole proxy daemon (guacd) version 1.6.0 started
 
 | 组件 | 来源 |
 | --- | --- |
-| guacamole-server 1.6.0 | Apache 官方源码，校验 SHA-256；只编译 RDP 支持。加了一个补丁：每个会话进程在 guacd 结束时随之结束 |
+| guacamole-server 1.6.0 | Apache 官方源码，校验 SHA-256；只编译 RDP 支持。加了两个补丁：每个会话进程在 guacd 结束时随之结束；把屏幕的缩放比例作为 RDP 的 desktopScaleFactor 交给远端（guacamole 原本不传，高分屏上界面会小一半） |
 | FreeRDP 2.11.7 | AlmaLinux 8 的源码包 `freerdp-2.11.7-16.el8_10`，带上 RHEL 的全部 86 个补丁（含安全修复）重新编译；不编译 X11、音频、打印、智能卡、磁盘/串口/USB 重定向等用不到的部分 |
 | 依赖库（OpenSSL 1.1.1k、cairo、libjpeg-turbo、libpng、libwebp 等） | AlmaLinux 8.10 软件源的二进制包 |
 
@@ -192,7 +192,7 @@ guacd 没有任何认证，能连上它端口的人就能让它去连任何地�
 
 ### 5.1 数据密钥
 
-网关用一把 32 字节的 AES-256 密钥加密 Passkey 文件，以及配置中的 SMTP 密码和 TLS 私钥（AES-256-GCM，
+网关用一把 32 字节的 AES-256 密钥加密 Passkey 文件，以及配置中的 SMTP 密码、TLS 私钥和用户名单（AES-256-GCM，
 密文被改动一个字节都会拒绝加载）。读取顺序：环境变量 `WVPN_DATA_KEY`（base64）→ `-data-key` 指定的文件
 → `-config` 同目录下的 `webvpn-data.key`。都没有、且还没有任何加密数据时，首次启动会自动生成。
 
@@ -342,9 +342,23 @@ Windows 侧需要：开启远程桌面、允许所用账号远程登录、防火
 键盘布局收在「更多选项」里（默认开启字体平滑、桌面壁纸、窗口主题、无损画质、按屏幕像素密度显示）。
 连接后在新标签页打开，工具栏收在顶部中间，鼠标移到顶边展开。
 
-## 10. 从 v0.12.x / v0.13.x 升级
+## 10. 从 v0.12.x / v0.13.x / v0.14.x 升级
 
-**从 v0.13.x 升级**：换二进制后重启即可，数据格式没有变化。v0.14.0 起 linux_amd64 版内置 guacd，此前为远程桌面
+**从 v0.14.x 升级**：v0.15.0 首次启动时把 `config.json` 里的用户名单（`allowed_users`、`admins`、`smtp.username`、
+`smtp.from`、预置桌面的 `users`）**就地加密**，日志里出现一行 `warning: the user lists in … were in plain text and
+are now sealed`——升级时出现一次是正常的。加密之后 **v0.14.x 读不懂这个文件**，所以同样先备份：
+
+```bash
+sudo systemctl stop webvpn
+sudo cp -a /var/lib/webvpn /var/lib/webvpn.bak-$(date +%F)
+sudo tar -xzf webvpn_v0.15.0_linux_amd64.tar.gz -C /opt/webvpn
+sudo systemctl start webvpn
+sudo grep -E '"(allowed_users|admins)": "sealed:v1:' /var/lib/webvpn/config.json   # 两行都是密文即完成
+```
+
+回退：停止服务 → 换回 v0.14.x → 用备份覆盖 `/var/lib/webvpn` → 启动。
+
+**从 v0.13.x 升级**：先按上面的方式备份，换二进制后重启即可；用户名单同样会被就地加密（见上）。v0.14.0 起 linux_amd64 版内置 guacd，此前为远程桌面
 安装的系统 guacd 不再使用：去掉服务里的 `-guacd …` 参数（留着它会继续用系统 guacd）、`LD_LIBRARY_PATH` 设置，
 确认日志里出现 `rdp: using the embedded guacd` 后，可以卸载系统的 guacd 软件包。
 
