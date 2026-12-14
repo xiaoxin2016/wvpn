@@ -172,7 +172,12 @@
     const sw = w * scale, sh = h * scale;
     host.style.width = sw + "px";
     host.style.height = sh + "px";
-    host.classList.toggle("center", sw <= window.innerWidth && sh <= window.innerHeight);
+    // Centred by its offsets, not by a CSS transform: Guacamole finds where
+    // the mouse is on the desktop from offsetLeft/offsetTop, which a
+    // transform does not move, so a centring transform sent every click half
+    // a window away.
+    host.style.left = Math.max(0, Math.floor((window.innerWidth - sw) / 2)) + "px";
+    host.style.top = Math.max(0, Math.floor((window.innerHeight - sh) / 2)) + "px";
     $("session").classList.toggle("scroll", !auto && !fit);
     $("btn-fit").textContent = fit ? "原始大小" : "适应窗口";
   }
