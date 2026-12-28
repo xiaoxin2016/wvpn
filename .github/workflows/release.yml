@@ -40,7 +40,9 @@ jobs:
           fetch-depth: 0
 
       # A manual run may name a tag that does not exist yet, which is how a
-      # release is cut from the Actions UI rather than from a workstation.
+      # release is cut from the Actions UI rather than from a workstation. An
+      # existing tag is checked out here; a new one is only created once the
+      # security gates have passed, below.
       - name: resolve tag
         id: tag
         run: |
@@ -49,13 +51,10 @@ jobs:
           if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
             echo "tag ${tag} already exists"
             git checkout --detach "refs/tags/${tag}"
+            echo "new=false" >> "$GITHUB_OUTPUT"
           else
-            echo "creating tag ${tag} at $(git rev-parse --short HEAD)"
-            # An annotated tag needs a committer; the runner has none by default.
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git tag -a "${tag}" -m "${tag}"
-            git push origin "refs/tags/${tag}"
+            echo "tag ${tag} will be created at $(git rev-parse --short HEAD) once the gates pass"
+            echo "new=true" >> "$GITHUB_OUTPUT"
           fi
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
 
@@ -64,6 +63,30 @@ jobs:
           go-version: ${{ env.GO_VERSION }}
           check-latest: true
 
+      # The mandatory security checks (CLAUDE.md, 9.5): any that fails, is
+      # skipped or is missing stops the release here, before anything is
+      # tagged, built or published.
+      - name: security gates
+        run: |
+          set -euo pipefail
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then echo "not gofmt-formatted:"; echo "$unformatted"; exit 1; fi
+          go vet ./...
+          go test -race -count=1 ./...
+          scripts/security-gate.sh
+          go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+
+      - name: create tag
+        if: steps.tag.outputs.new == 'true'
+        run: |
+          set -euo pipefail
+          tag="${{ steps.tag.outputs.tag }}"
+          # An annotated tag needs a committer; the runner has none by default.
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "${tag}" -m "${tag}"
+          git push origin "refs/tags/${tag}"
+
       # guacd, with its RDP support and every library it needs beyond glibc,
       # built in an AlmaLinux 8 container (glibc 2.28) and embedded in the
       # linux/amd64 binary, which then needs nothing installed to offer remote
@@ -71,12 +94,10 @@ jobs:
       - name: build the embedded guacd
         run: scripts/build-guacd-bundle.sh
 
-      - name: vet and test
+      - name: vet and test with the embedded guacd
         run: |
-          go vet ./...
           go vet -tags guacd_bundle ./...
-          go test ./...
-          go test -tags guacd_bundle ./internal/rdp/
+          go test -count=1 -tags guacd_bundle ./internal/rdp/
 
       - name: build
         env:

@@ -126,7 +126,7 @@ guacd: guacd[30220]: INFO:	Guacamole proxy daemon (guacd) version 1.6.0 started
 
 | 组件 | 来源 |
 | --- | --- |
-| guacamole-server 1.6.0 | Apache 官方源码，校验 SHA-256；只编译 RDP 支持。加了两个补丁：每个会话进程在 guacd 结束时随之结束；把屏幕的缩放比例作为 RDP 的 desktopScaleFactor 交给远端（guacamole 原本不传，高分屏上界面会小一半） |
+| guacamole-server 1.6.0 | Apache 官方源码，校验 SHA-256；只编译 RDP 支持。加了三个补丁：每个会话进程在 guacd 结束时随之结束；把屏幕的缩放比例作为 RDP 的 desktopScaleFactor 交给远端（guacamole 原本不传，高分屏上界面会小一半）；新增 `cert-name` 参数，让网关连接检查过的地址时，远端证书仍按主机名校验 |
 | FreeRDP 2.11.7 | AlmaLinux 8 的源码包 `freerdp-2.11.7-16.el8_10`，带上 RHEL 的全部 86 个补丁（含安全修复）重新编译；不编译 X11、音频、打印、智能卡、磁盘/串口/USB 重定向等用不到的部分 |
 | 依赖库（OpenSSL 1.1.1k、cairo、libjpeg-turbo、libpng、libwebp 等） | AlmaLinux 8.10 软件源的二进制包 |
 

@@ -90,73 +90,82 @@ type config struct {
 	trustForwarded bool
 }
 
-func main() {
+// parseFlags reads the command line into a config.
+func parseFlags(fs *flag.FlagSet, args []string) (config, bool, error) {
 	var c config
-	flag.StringVar(&c.addr, "addr", ":8080", "listen address")
-	flag.StringVar(&c.tlsCert, "tls-cert", "", "TLS certificate file; serves HTTPS when set together with -tls-key")
-	flag.StringVar(&c.tlsKey, "tls-key", "", "TLS private key file")
-	flag.StringVar(&c.portal, "name", "WebVPN", "name shown on the portal page (never on the sign-in page) until a site title is set in the admin console")
-	flag.StringVar(&c.resource, "bookmarks", "", "JSON file of portal links, imported once on first run; afterwards the admin console owns them")
+	fs.StringVar(&c.addr, "addr", ":8080", "listen address")
+	fs.StringVar(&c.tlsCert, "tls-cert", "", "TLS certificate file; serves HTTPS when set together with -tls-key")
+	fs.StringVar(&c.tlsKey, "tls-key", "", "TLS private key file")
+	fs.StringVar(&c.portal, "name", "WebVPN", "name shown on the portal page (never on the sign-in page) until a site title is set in the admin console")
+	fs.StringVar(&c.resource, "bookmarks", "", "JSON file of portal links, imported once on first run; afterwards the admin console owns them")
 
-	flag.StringVar(&c.urlMode, "url-mode", "", "initial target encoding: plain | wrd | subdomain; the console owns it afterwards")
-	flag.StringVar(&c.urlKey, "url-key", webvpn.DefaultWRDKey, "AES key for -url-mode wrd (16, 24 or 32 bytes)")
-	flag.StringVar(&c.baseDomain, "base-domain", "", "initial wildcard domain targets are addressed under, e.g. intra.corp.com")
-	flag.StringVar(&c.portalHost, "portal-host", "", "initial name for the portal itself; defaults to app.<base-domain>")
-	flag.StringVar(&c.publicPort, "public-port", "", "initial port browsers reach the gateway on, when not the scheme default")
+	fs.StringVar(&c.urlMode, "url-mode", "", "initial target encoding: plain | wrd | subdomain; the console owns it afterwards")
+	fs.StringVar(&c.urlKey, "url-key", webvpn.DefaultWRDKey, "AES key for -url-mode wrd (16, 24 or 32 bytes)")
+	fs.StringVar(&c.baseDomain, "base-domain", "", "initial wildcard domain targets are addressed under, e.g. intra.corp.com")
+	fs.StringVar(&c.portalHost, "portal-host", "", "initial name for the portal itself; defaults to app.<base-domain>")
+	fs.StringVar(&c.publicPort, "public-port", "", "initial port browsers reach the gateway on, when not the scheme default")
 
-	flag.StringVar(&c.allowHosts, "allow", "", "hard allowlist of target hosts (suffix match), applied on top of the console's site policy; empty means any")
-	flag.StringVar(&c.denyHosts, "deny", "", "hard denylist of target hosts (suffix match), applied on top of the console's site policy")
-	flag.BoolVar(&c.allowPrivate, "allow-private", false, "allow targets that resolve to loopback/private/link-local addresses")
-	flag.BoolVar(&c.insecureTLS, "insecure-tls", false, "skip certificate verification for upstream HTTPS")
-	flag.StringVar(&c.jsRewrite, "js-rewrite", "related",
+	fs.StringVar(&c.allowHosts, "allow", "", "hard allowlist of target hosts (suffix match), applied on top of the console's site policy; empty means any")
+	fs.StringVar(&c.denyHosts, "deny", "", "hard denylist of target hosts (suffix match), applied on top of the console's site policy")
+	fs.BoolVar(&c.allowPrivate, "allow-private", false, "allow targets that resolve to loopback/private/link-local addresses")
+	fs.BoolVar(&c.insecureTLS, "insecure-tls", false, "skip certificate verification for upstream HTTPS")
+	fs.StringVar(&c.jsRewrite, "js-rewrite", "related",
 		"rewrite absolute URLs inside scripts and JSON: off | related (same registrable domain) | all")
-	flag.Int64Var(&c.maxRewrite, "max-rewrite-bytes", 8<<20, "largest response body that gets rewritten")
-	flag.DurationVar(&c.dialTimeout, "dial-timeout", 10*time.Second, "upstream dial timeout")
-	flag.DurationVar(&c.respTimeout, "response-timeout", 30*time.Second, "upstream response header timeout")
+	fs.Int64Var(&c.maxRewrite, "max-rewrite-bytes", 8<<20, "largest response body that gets rewritten")
+	fs.DurationVar(&c.dialTimeout, "dial-timeout", 10*time.Second, "upstream dial timeout")
+	fs.DurationVar(&c.respTimeout, "response-timeout", 30*time.Second, "upstream response header timeout")
 
-	flag.BoolVar(&c.noAuth, "no-auth", false, "disable sign-in entirely (development only)")
-	flag.StringVar(&c.configPath, "config", "webvpn-config.json", "file holding the admin-editable access policy")
-	flag.StringVar(&c.passkeyPath, "passkeys", "",
+	fs.BoolVar(&c.noAuth, "no-auth", false, "disable sign-in entirely (development only)")
+	fs.StringVar(&c.configPath, "config", "webvpn-config.json", "file holding the admin-editable access policy")
+	fs.StringVar(&c.passkeyPath, "passkeys", "",
 		"file holding users' passkeys (default: webvpn-passkeys.json next to -config)")
-	flag.StringVar(&c.dataKeyPath, "data-key", "",
+	fs.StringVar(&c.dataKeyPath, "data-key", "",
 		"file holding the key that seals the passkey file and the configuration's SMTP password and TLS key (default: webvpn-data.key beside -config, created on first run); the "+dataKeyEnv+" environment variable, base64, takes precedence")
-	flag.StringVar(&c.guacdBin, "guacd", "",
+	fs.StringVar(&c.guacdBin, "guacd", "",
 		"guacd executable for remote desktops, started and supervised by the gateway on a loopback port (default: the embedded guacd in linux/amd64 releases, else guacd from $PATH or /usr/sbin)")
-	flag.StringVar(&c.guacdAddr, "guacd-addr", "",
+	fs.StringVar(&c.guacdAddr, "guacd-addr", "",
 		"host:port of a guacd the operator runs instead; the gateway then starts none")
-	flag.StringVar(&c.guacdDir, "guacd-dir", "",
+	fs.StringVar(&c.guacdDir, "guacd-dir", "",
 		"where the embedded guacd is unpacked and run from (default: a guacd directory beside -config); must not be on a noexec mount")
-	flag.StringVar(&c.magicFile, "magic-file", "",
+	fs.StringVar(&c.magicFile, "magic-file", "",
 		"file holding the word that reopens e-mail sign-in for an account with a passkey (default: magic.txt next to the executable)")
-	flag.StringVar(&c.defaultDomain, "default-domain", "", "initial default e-mail domain, e.g. test.com")
-	flag.StringVar(&c.allowUsers, "allow-user", "", "initial comma-separated allowlist of accounts, e.g. \"*@test.com\"")
-	flag.StringVar(&c.admins, "admin", "", "initial comma-separated admin accounts")
-	flag.BoolVar(&c.logHeaders, "log-headers", false,
+	fs.StringVar(&c.defaultDomain, "default-domain", "", "initial default e-mail domain, e.g. test.com")
+	fs.StringVar(&c.allowUsers, "allow-user", "", "initial comma-separated allowlist of accounts, e.g. \"*@test.com\"")
+	fs.StringVar(&c.admins, "admin", "", "initial comma-separated admin accounts")
+	fs.BoolVar(&c.logHeaders, "log-headers", false,
 		"log every proxied request's outbound headers and every Set-Cookie, to compare with what a browser sends directly; writes cookies and tokens in clear")
-	flag.DurationVar(&c.sessionTTL, "session-ttl", time.Hour,
+	fs.DurationVar(&c.sessionTTL, "session-ttl", time.Hour,
 		"how long a sign-in survives without use; the console can change it afterwards")
-	flag.DurationVar(&c.codeTTL, "code-ttl", 5*time.Minute, "how long a verification code stays valid")
+	fs.DurationVar(&c.codeTTL, "code-ttl", 5*time.Minute, "how long a verification code stays valid")
 
-	flag.BoolVar(&c.ignoreEmail, "ignore-email", false, "print verification codes to the console instead of mailing them")
-	flag.StringVar(&c.smtpAddr, "smtp-addr", "", "SMTP submission service, host:port")
-	flag.StringVar(&c.smtpUser, "smtp-user", "", "SMTP username")
-	flag.StringVar(&c.smtpPass, "smtp-pass", "", "SMTP password; prefer WEBVPN_SMTP_PASS")
-	flag.StringVar(&c.smtpFrom, "smtp-from", "", "envelope sender address")
-	flag.StringVar(&c.smtpTLSMode, "smtp-tls-mode", store.TLSAuto,
+	fs.BoolVar(&c.ignoreEmail, "ignore-email", false, "print verification codes to the console instead of mailing them")
+	fs.StringVar(&c.smtpAddr, "smtp-addr", "", "SMTP submission service, host:port")
+	fs.StringVar(&c.smtpUser, "smtp-user", "", "SMTP username")
+	fs.StringVar(&c.smtpPass, "smtp-pass", "", "SMTP password; prefer WEBVPN_SMTP_PASS")
+	fs.StringVar(&c.smtpFrom, "smtp-from", "", "envelope sender address")
+	fs.StringVar(&c.smtpTLSMode, "smtp-tls-mode", store.TLSAuto,
 		"SMTP transport security: auto (STARTTLS when offered) | require | none | implicit (direct TLS, port 465)")
-	flag.BoolVar(&c.smtpPlain, "smtp-allow-plaintext-auth", false,
+	fs.BoolVar(&c.smtpPlain, "smtp-allow-plaintext-auth", false,
 		"allow SMTP AUTH over an unencrypted connection, as an internal relay on port 25 may require")
-	flag.StringVar(&c.smtpHELO, "smtp-helo", "", "name announced in EHLO; some relays reject the default")
-	flag.BoolVar(&c.smtpInsecure, "smtp-insecure", false, "skip SMTP certificate verification")
-	flag.StringVar(&c.mailSubject, "mail-subject", "", "subject line of the code e-mail")
+	fs.StringVar(&c.smtpHELO, "smtp-helo", "", "name announced in EHLO; some relays reject the default")
+	fs.BoolVar(&c.smtpInsecure, "smtp-insecure", false, "skip SMTP certificate verification")
+	fs.StringVar(&c.mailSubject, "mail-subject", "", "subject line of the code e-mail")
 
-	flag.BoolVar(&c.trustForwarded, "trust-proxy-headers", false,
+	fs.BoolVar(&c.trustForwarded, "trust-proxy-headers", false,
 		"believe X-Real-IP / X-Forwarded-For from any peer; they are honoured from loopback peers regardless")
-	flag.BoolVar(&c.trustForwarded, "trust-forwarded-for", false, "deprecated alias of -trust-proxy-headers")
-	showVersion := flag.Bool("version", false, "print build information and exit")
-	flag.Parse()
+	fs.BoolVar(&c.trustForwarded, "trust-forwarded-for", false, "deprecated alias of -trust-proxy-headers")
+	showVersion := fs.Bool("version", false, "print build information and exit")
+	err := fs.Parse(args)
+	return c, *showVersion, err
+}
 
-	if *showVersion {
+func main() {
+	c, showVersion, err := parseFlags(flag.CommandLine, os.Args[1:])
+	if err != nil {
+		os.Exit(2)
+	}
+
+	if showVersion {
 		fmt.Printf("webvpn %s (commit %s, built %s, %s)\n", version, commit, buildDate, runtime.Version())
 		if rdp.EmbeddedGuacd() {
 			fmt.Println("remote desktops: guacd embedded")
@@ -314,21 +323,31 @@ func run(c config, logger *log.Logger) error {
 			// A typed host is held to what a typed web address is: the
 			// console's site policy, the command-line lists, and the
 			// internal-address guard on every address the name resolves to.
-			CheckDirect: func(ctx context.Context, host string) error {
+			ResolveDirect: func(ctx context.Context, host string) (netip.Addr, error) {
 				check, err := guard.CheckTarget(host, false)
 				if err != nil {
-					return err
+					return netip.Addr{}, err
 				}
 				addrs, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 				if err != nil {
-					return err
+					return netip.Addr{}, err
 				}
+				if len(addrs) == 0 {
+					return netip.Addr{}, fmt.Errorf("%s resolves to no address", host)
+				}
+				// Every address must pass, so that none of them is a way
+				// around the check; IPv4 is preferred, as FreeRDP would.
+				dial := addrs[0].Unmap()
 				for _, a := range addrs {
-					if err := guard.CheckDialAddr(a.Unmap(), check); err != nil {
-						return err
+					a = a.Unmap()
+					if err := guard.CheckDialAddr(a, check); err != nil {
+						return netip.Addr{}, err
+					}
+					if a.Is4() && !dial.Is4() {
+						dial = a
 					}
 				}
-				return nil
+				return dial, nil
 			},
 			ClientIP: manager.ClientIP,
 			Logger:   logger,

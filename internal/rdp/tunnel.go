@@ -36,6 +36,11 @@ type connectParams struct {
 	Wallpaper, Theming, FontSmoothing      bool
 	FullWindowDrag, DesktopComposition     bool
 	MenuAnimations, Lossless, DisableAudio bool
+
+	// Dial, when set, is the address guacd connects to in place of the
+	// desktop's host: the one the access policy checked. CertName is then
+	// the name the server's certificate is held to.
+	Dial, CertName string
 }
 
 // Guacamole status codes the gateway reports itself.
@@ -58,7 +63,11 @@ func boolArg(b bool) string {
 // recording, remote app or SFTP, whatever a newer guacd may add.
 func connectValues(t store.RDPTarget, p connectParams) map[string]string {
 	host, port, _ := net.SplitHostPort(t.Address())
+	if p.Dial != "" {
+		host = p.Dial
+	}
 	v := map[string]string{
+		"cert-name":   p.CertName,
 		"hostname":    host,
 		"port":        port,
 		"username":    p.Username,
@@ -127,6 +136,9 @@ func handshake(conn net.Conn, r *reader, t store.RDPTarget, p connectParams) (id
 		if !asked[name] {
 			missing = append(missing, name)
 		}
+	}
+	if p.CertName != "" && !asked["cert-name"] {
+		missing = append(missing, "cert-name")
 	}
 
 	var out []byte

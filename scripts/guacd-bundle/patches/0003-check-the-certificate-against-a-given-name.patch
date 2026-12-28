@@ -1,0 +1,91 @@
+# Check the server's certificate against a given name.
+#
+# The gateway resolves a host the user typed, checks every address it
+# resolves to against its policy, and connects guacd to the address it
+# checked — otherwise guacd would resolve the name again, and could be sent
+# somewhere the check never saw. The certificate must still match the name
+# the user asked for, not the address: a new "cert-name" parameter sets
+# FreeRDP's CertificateName, which its certificate check uses in place of the
+# hostname. Left empty, nothing changes.
+
+diff -ru a/src/protocols/rdp/settings.c b/src/protocols/rdp/settings.c
+--- a/src/protocols/rdp/settings.c	2026-12-28 15:32:00.837406177 +0000
++++ b/src/protocols/rdp/settings.c	2026-12-28 15:32:15.199528388 +0000
+@@ -81,6 +81,7 @@
+     "ignore-cert",
+     "cert-tofu",
+     "cert-fingerprints",
++    "cert-name",
+     "disable-auth",
+     "remote-app",
+     "remote-app-dir",
+@@ -318,6 +319,14 @@
+     IDX_CERTIFICATE_FINGERPRINTS,
+ 
+     /**
++     * The name the server's certificate must carry, when it is not the
++     * hostname: the connection may be made to an address resolved and checked
++     * beforehand, while the certificate is still held to the name. If
++     * omitted, the certificate is checked against the hostname.
++     */
++    IDX_CERTIFICATE_NAME,
++
++    /**
+      * "true" if authentication should be disabled, "false" or blank otherwise.
+      * This is different from the authentication that takes place when a user
+      * provides their username and password. Authentication is required by
+@@ -764,6 +773,11 @@
+         guac_user_parse_args_string(user, GUAC_RDP_CLIENT_ARGS, argv,
+                 IDX_CERTIFICATE_FINGERPRINTS, NULL);
+ 
++    /* Name the certificate is checked against, if not the hostname */
++    settings->certificate_name =
++        guac_user_parse_args_string(user, GUAC_RDP_CLIENT_ARGS, argv,
++                IDX_CERTIFICATE_NAME, NULL);
++
+     /* Disable authentication */
+     settings->disable_authentication =
+         guac_user_parse_args_boolean(user, GUAC_RDP_CLIENT_ARGS, argv,
+@@ -1372,6 +1386,7 @@
+     guac_mem_free(settings->drive_path);
+     guac_mem_free(settings->hostname);
+     guac_mem_free(settings->certificate_fingerprints);
++    guac_mem_free(settings->certificate_name);
+     guac_mem_free(settings->initial_program);
+     guac_mem_free(settings->password);
+     guac_mem_free(settings->preconnection_blob);
+@@ -1706,6 +1721,9 @@
+     freerdp_settings_set_bool(rdp_settings, FreeRDP_Authentication, !guac_settings->disable_authentication);
+     freerdp_settings_set_bool(rdp_settings, FreeRDP_IgnoreCertificate, guac_settings->ignore_certificate);
+     freerdp_settings_set_bool(rdp_settings, FreeRDP_AutoAcceptCertificate, guac_settings->certificate_tofu);
++    if (guac_settings->certificate_name != NULL)
++        freerdp_settings_set_string(rdp_settings, FreeRDP_CertificateName,
++                guac_settings->certificate_name);
+     if (guac_settings->certificate_fingerprints != NULL)
+         freerdp_settings_set_string(rdp_settings, FreeRDP_CertificateAcceptedFingerprints, 
+                 guac_strdup(guac_settings->certificate_fingerprints));
+@@ -1947,6 +1965,8 @@
+     rdp_settings->Authentication = !guac_settings->disable_authentication;
+     rdp_settings->IgnoreCertificate = guac_settings->ignore_certificate;
+     rdp_settings->AutoAcceptCertificate = guac_settings->certificate_tofu;
++    if (guac_settings->certificate_name != NULL)
++        rdp_settings->CertificateName = guac_strdup(guac_settings->certificate_name);
+     if (guac_settings->certificate_fingerprints != NULL)
+         rdp_settings->CertificateAcceptedFingerprints = guac_strdup(guac_settings->certificate_fingerprints);
+ 
+diff -ru a/src/protocols/rdp/settings.h b/src/protocols/rdp/settings.h
+--- a/src/protocols/rdp/settings.h	2026-12-28 15:32:00.837599543 +0000
++++ b/src/protocols/rdp/settings.h	2026-12-28 15:32:15.199753978 +0000
+@@ -314,6 +314,12 @@
+     char* certificate_fingerprints;
+ 
+     /**
++     * The name the server's certificate is checked against instead of the
++     * hostname, or NULL to check it against the hostname.
++     */
++    char* certificate_name;
++
++    /**
+      * Whether authentication should be disabled. This is different from the
+      * authentication that takes place when a user provides their username
+      * and password. Authentication is required by definition for NLA.

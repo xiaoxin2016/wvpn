@@ -3,20 +3,21 @@ package webvpn
 import (
 	"bytes"
 	"embed"
-	"html/template"
 	"net/http"
 	"net/url"
 	"time"
+
+	"github.com/xiaoxin2016/wvpn/internal/webasset"
 )
 
 //go:embed assets/portal.html assets/untrusted.html assets/shim.js
 var assetsFS embed.FS
 
-var portalTmpl = template.Must(template.ParseFS(assetsFS, "assets/portal.html"))
+var portalTmpl = webasset.MustTemplate(assetsFS, "assets/portal.html")
 
-var untrustedTmpl = template.Must(template.ParseFS(assetsFS, "assets/untrusted.html"))
+var untrustedTmpl = webasset.MustTemplate(assetsFS, "assets/untrusted.html")
 
-var shimJS, _ = assetsFS.ReadFile("assets/shim.js")
+var shimJS = webasset.MustJS(assetsFS, "assets/shim.js")
 
 // Bookmark is one entry on the landing page.
 type Bookmark struct {

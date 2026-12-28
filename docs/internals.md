@@ -5,7 +5,10 @@
 ## 代码结构
 
 ```
-.github/workflows/release.yml  打 tag 后交叉编译并发布 Release
+.github/workflows/ci.yml       每个 PR：gofmt、vet、-race 测试、安全门禁、govulncheck
+.github/workflows/release.yml  先过同一组门禁，再打 tag、构建内置 guacd、编译并发布 Release
+scripts/security-gate.sh    安全门禁：列出必须运行并通过的安全测试，失败、跳过或缺失都算不通过
+internal/webasset/          网关自己的页面与脚本在启动时去掉注释（tdewolff/minify，保留模板动作）
 cmd/webvpn/main.go          命令行、装配、优雅退出
 internal/store/store.go     持久化配置：登录策略、访问策略、书签（管理后台唯一写入点）
 internal/webvpn/codec.go    三种 URL 编解码（plain / wrd / subdomain）
@@ -45,8 +48,11 @@ go build -o webvpn ./cmd/webvpn
 ./webvpn -version          # webvpn dev (commit none, built unknown, go1.26.x)
 ```
 
-打版本时推一个 `v` 开头的 tag，GitHub Actions（`.github/workflows/release.yml`）会跑
-`go vet` 与全量测试，再编译 Linux x86_64（amd64）静态二进制并发布 Release（只发布这一个平台）：
+打版本时推一个 `v` 开头的 tag，GitHub Actions（`.github/workflows/release.yml`）先跑安全门禁
+（gofmt、`go vet`、带 `-race` 的全量测试、`scripts/security-gate.sh`、`govulncheck`），全部通过才打 tag 并
+编译 Linux x86_64（amd64）静态二进制、发布 Release（只发布这一个平台）。每个 PR 由 `.github/workflows/ci.yml`
+跑同一组检查。新增或改动接口时，要同时更新 `internal/auth/security_test.go`、`internal/rdp/security_test.go`
+里审核过的接口清单与字段清单，否则门禁不通过：
 
 ```bash
 git tag -a v0.1.0 -m "v0.1.0"

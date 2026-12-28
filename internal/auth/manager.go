@@ -16,11 +16,14 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/xiaoxin2016/wvpn/internal/store"
+	"github.com/xiaoxin2016/wvpn/internal/webasset"
 )
 
 // sessionCookie is deliberately anonymous: the sign-in surface should not name
@@ -278,19 +281,19 @@ func New(opts Options) (*Manager, error) {
 		opts.Now = time.Now
 	}
 
-	login, err := template.ParseFS(assetsFS, "assets/login.html")
+	login, err := webasset.Template(assetsFS, "assets/login.html")
 	if err != nil {
 		return nil, err
 	}
-	admin, err := template.ParseFS(assetsFS, "assets/admin.html")
+	admin, err := webasset.Template(assetsFS, "assets/admin.html")
 	if err != nil {
 		return nil, err
 	}
-	setup, err := template.ParseFS(assetsFS, "assets/setup.html")
+	setup, err := webasset.Template(assetsFS, "assets/setup.html")
 	if err != nil {
 		return nil, err
 	}
-	account, err := template.ParseFS(assetsFS, "assets/account.html")
+	account, err := webasset.Template(assetsFS, "assets/account.html")
 	if err != nil {
 		return nil, err
 	}
@@ -399,42 +402,95 @@ func (m *Manager) sweep() {
 // upstream requests.
 func (m *Manager) CookieName() string { return sessionCookie }
 
+// Access is who may use a route, as the route itself enforces it.
+type Access string
+
+const (
+	// AccessPublic routes serve anyone: signing in, setup (which checks its
+	// own token), signing out and renewal.
+	AccessPublic Access = "public"
+	// AccessSession routes need a signed-in account.
+	AccessSession Access = "session"
+	// AccessAdmin routes need an administrator.
+	AccessAdmin Access = "admin"
+)
+
+// RouteInfo is one endpoint and who may use it.
+type RouteInfo struct {
+	Pattern string
+	Access  Access
+}
+
+type route struct {
+	RouteInfo
+	h http.HandlerFunc
+	// any host, rather than only the gateway's own.
+	anyHost bool
+}
+
+// routes is every identity endpoint. Each enforces its access itself; the
+// table says what that is, so it can be checked (see RouteTable).
+func (m *Manager) routes() []route {
+	pub := func(p string, h http.HandlerFunc) route { return route{RouteInfo{p, AccessPublic}, h, false} }
+	ses := func(p string, h func(http.ResponseWriter, *http.Request, *Session)) route {
+		return route{RouteInfo{p, AccessSession}, m.requireSessionAPI(h), false}
+	}
+	adm := func(p string, h http.HandlerFunc) route {
+		return route{RouteInfo{p, AccessAdmin}, m.requireAdminAPI(h), false}
+	}
+	return []route{
+		pub("GET /setup", m.handleSetupPage),
+		pub("POST /setup", m.handleSetup),
+		pub("POST /setup/test", m.handleSetupTest),
+		pub("GET /login", m.handleLoginPage),
+		pub("POST /auth/code", m.handleRequestCode),
+		pub("POST /auth/verify", m.handleVerify),
+		pub("POST /auth/passkey/options", m.handlePasskeyOptions),
+		pub("POST /auth/passkey/verify", m.handlePasskeyVerify),
+		pub("POST /auth/fallback", m.handleFallback),
+		pub("/logout", m.handleLogout),
+		{RouteInfo{"GET /account", AccessSession}, m.handleAccountPage, false},
+		ses("GET /account/api/passkeys", m.handleListPasskeys),
+		ses("POST /account/api/code", m.handleChangeCode),
+		ses("POST /account/api/passkeys/begin", m.handleRegisterBegin),
+		ses("POST /account/api/passkeys/finish", m.handleRegisterFinish),
+		ses("POST /account/api/passkeys/delete", m.handleDeletePasskey),
+		ses("POST /account/api/passkeys/rename", m.handleRenamePasskey),
+		{RouteInfo{"GET /admin", AccessAdmin}, m.handleAdminPage, false},
+		adm("GET /admin/api/config", m.handleGetConfig),
+		adm("POST /admin/api/config", m.handleSetConfig),
+		adm("GET /admin/api/sessions", m.handleListSessions),
+		adm("POST /admin/api/sessions/revoke", m.handleRevokeSession),
+		adm("POST /admin/api/smtp/test", m.handleTestMail),
+		// Renewal answers on every host the gateway serves, not just the
+		// portal: a page open on a proxied site has to be able to keep the
+		// sign-in alive too, and under the sub-domain codec that page is on a
+		// host of its own. It extends only the session it is sent with.
+		{RouteInfo{RenewPath, AccessPublic}, m.handleRenew, true},
+	}
+}
+
+// RouteTable lists the identity endpoints and who may use each.
+func (m *Manager) RouteTable() []RouteInfo {
+	var out []RouteInfo
+	for _, r := range m.routes() {
+		out = append(out, r.RouteInfo)
+	}
+	return out
+}
+
 // Routes registers the identity endpoints. Everything else is expected to be
 // wrapped in Require. Under the subdomain URL mode these paths belong to the
 // gateway only on its own host; anywhere else they are handed to the fallback,
 // so a proxied site keeps its own /login.
 func (m *Manager) Routes(mux *http.ServeMux) {
-	route := func(pattern string, h http.HandlerFunc) {
-		mux.HandleFunc(pattern, m.gatewayOnly(h))
+	for _, r := range m.routes() {
+		if r.anyHost {
+			mux.HandleFunc(r.Pattern, r.h)
+		} else {
+			mux.HandleFunc(r.Pattern, m.gatewayOnly(r.h))
+		}
 	}
-	route("GET /setup", m.handleSetupPage)
-	route("POST /setup", m.handleSetup)
-	route("POST /setup/test", m.handleSetupTest)
-	route("GET /login", m.handleLoginPage)
-	route("POST /auth/code", m.handleRequestCode)
-	route("POST /auth/verify", m.handleVerify)
-	route("POST /auth/passkey/options", m.handlePasskeyOptions)
-	route("POST /auth/passkey/verify", m.handlePasskeyVerify)
-	route("POST /auth/fallback", m.handleFallback)
-	route("/logout", m.handleLogout)
-	route("GET /account", m.handleAccountPage)
-	route("GET /account/api/passkeys", m.requireSessionAPI(m.handleListPasskeys))
-	route("POST /account/api/code", m.requireSessionAPI(m.handleChangeCode))
-	route("POST /account/api/passkeys/begin", m.requireSessionAPI(m.handleRegisterBegin))
-	route("POST /account/api/passkeys/finish", m.requireSessionAPI(m.handleRegisterFinish))
-	route("POST /account/api/passkeys/delete", m.requireSessionAPI(m.handleDeletePasskey))
-	route("POST /account/api/passkeys/rename", m.requireSessionAPI(m.handleRenamePasskey))
-	route("GET /admin", m.handleAdminPage)
-	route("GET /admin/api/config", m.requireAdminAPI(m.handleGetConfig))
-	route("POST /admin/api/config", m.requireAdminAPI(m.handleSetConfig))
-	route("GET /admin/api/sessions", m.requireAdminAPI(m.handleListSessions))
-	route("POST /admin/api/sessions/revoke", m.requireAdminAPI(m.handleRevokeSession))
-	route("POST /admin/api/smtp/test", m.requireAdminAPI(m.handleTestMail))
-
-	// Renewal answers on every host the gateway serves, not just the portal:
-	// a page open on a proxied site has to be able to keep the sign-in alive
-	// too, and under the sub-domain codec that page is on a host of its own.
-	mux.HandleFunc(RenewPath, m.handleRenew)
 }
 
 // RenewPath is where a page asks for its sign-in to be extended. It sits under
@@ -974,20 +1030,20 @@ func (m *Manager) requireAdminAPI(next http.HandlerFunc) http.HandlerFunc {
 // store.Config: the SMTP password goes in through this struct but never comes
 // back out of it.
 type adminConfig struct {
-	SiteTitle     string             `json:"site_title"`
-	DefaultDomain string             `json:"default_domain"`
-	AllowedUsers  []string           `json:"allowed_users"`
-	Admins        []string           `json:"admins"`
-	Access        store.Access       `json:"access"`
-	Bookmarks     []store.Group      `json:"bookmarks"`
-	SMTP          adminSMTP          `json:"smtp"`
-	Gateway       store.Gateway      `json:"gateway"`
-	TLS           adminTLS           `json:"tls"`
-	SSO           store.SSO          `json:"sso"`
-	Headers       []store.HeaderRule `json:"headers"`
-	RDP           []store.RDPTarget  `json:"rdp"`
-	RDPDirect     store.RDPDirect    `json:"rdp_direct"`
-	Policy        store.Policy       `json:"policy"`
+	SiteTitle     string        `json:"site_title"`
+	DefaultDomain string        `json:"default_domain"`
+	AllowedUsers  []string      `json:"allowed_users"`
+	Admins        []string      `json:"admins"`
+	Access        accessView    `json:"access"`
+	Bookmarks     []groupView   `json:"bookmarks"`
+	SMTP          adminSMTP     `json:"smtp"`
+	Gateway       gatewayView   `json:"gateway"`
+	TLS           adminTLS      `json:"tls"`
+	SSO           ssoView       `json:"sso"`
+	Headers       []headerView  `json:"headers"`
+	RDP           []desktopView `json:"rdp"`
+	RDPDirect     directView    `json:"rdp_direct"`
+	Policy        policyView    `json:"policy"`
 }
 
 // adminTLS carries the gateway's certificate. The certificate itself is public
@@ -1030,15 +1086,17 @@ func viewOf(c store.Config) adminConfig {
 		DefaultDomain: c.DefaultDomain,
 		AllowedUsers:  c.AllowedUsers,
 		Admins:        c.Admins,
-		Access:        c.Access,
-		Bookmarks:     c.Bookmarks,
-		Gateway:       c.Gateway,
-		TLS:           tlsView(c.TLS),
-		SSO:           c.SSO,
-		Headers:       c.Headers,
-		RDP:           c.RDP,
-		RDPDirect:     c.RDPDirect,
-		Policy:        c.Policy,
+		Access:        accessView{Mode: c.Access.Mode, Sites: c.Access.Sites},
+		Bookmarks:     groupsView(c.Bookmarks),
+		Gateway: gatewayView{URLMode: c.Gateway.URLMode, BaseDomain: c.Gateway.BaseDomain, Host: c.Gateway.Host,
+			PublicPort: c.Gateway.PublicPort, PublicScheme: c.Gateway.PublicScheme},
+		TLS:     tlsView(c.TLS),
+		SSO:     ssoView{Mode: c.SSO.Mode, Hosts: c.SSO.Hosts},
+		Headers: headersView(c.Headers),
+		RDP:     desktopsView(c.RDP),
+		RDPDirect: directView{Off: c.RDPDirect.Off, Security: c.RDPDirect.Security, IgnoreCert: c.RDPDirect.IgnoreCert,
+			Clipboard: c.RDPDirect.Clipboard, Layout: c.RDPDirect.Layout},
+		Policy: policyView{SessionMinutes: c.Policy.SessionMinutes, ForwardFor: c.Policy.ForwardFor},
 		SMTP: adminSMTP{
 			Addr:           c.SMTP.Addr,
 			From:           c.SMTP.From,
@@ -1060,15 +1118,17 @@ func merge(in adminConfig, current store.Config) store.Config {
 		DefaultDomain: in.DefaultDomain,
 		AllowedUsers:  in.AllowedUsers,
 		Admins:        in.Admins,
-		Access:        in.Access,
-		Bookmarks:     in.Bookmarks,
-		Gateway:       in.Gateway,
-		TLS:           mergeTLS(in.TLS, current.TLS),
-		SSO:           in.SSO,
-		Headers:       in.Headers,
-		RDP:           in.RDP,
-		RDPDirect:     in.RDPDirect,
-		Policy:        in.Policy,
+		Access:        store.Access{Mode: in.Access.Mode, Sites: in.Access.Sites},
+		Bookmarks:     groupsIn(in.Bookmarks),
+		Gateway: store.Gateway{URLMode: in.Gateway.URLMode, BaseDomain: in.Gateway.BaseDomain, Host: in.Gateway.Host,
+			PublicPort: in.Gateway.PublicPort, PublicScheme: in.Gateway.PublicScheme},
+		TLS:     mergeTLS(in.TLS, current.TLS),
+		SSO:     store.SSO{Mode: in.SSO.Mode, Hosts: in.SSO.Hosts},
+		Headers: headersIn(in.Headers),
+		RDP:     desktopsIn(in.RDP),
+		RDPDirect: store.RDPDirect{Off: in.RDPDirect.Off, Security: in.RDPDirect.Security, IgnoreCert: in.RDPDirect.IgnoreCert,
+			Clipboard: in.RDPDirect.Clipboard, Layout: in.RDPDirect.Layout},
+		Policy: store.Policy{SessionMinutes: in.Policy.SessionMinutes, ForwardFor: in.Policy.ForwardFor},
 		SMTP: store.SMTP{
 			Addr:               in.SMTP.Addr,
 			From:               in.SMTP.From,
@@ -1161,18 +1221,78 @@ func (m *Manager) handleTestMail(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "sent_to": s.Email})
 }
 
+// sessionView is a session as the console lists it.
+type sessionView struct {
+	ID      string    `json:"id"`
+	Email   string    `json:"email"`
+	Admin   bool      `json:"admin"`
+	Created time.Time `json:"created"`
+	Expires time.Time `json:"expires"`
+	IP      string    `json:"ip"`
+}
+
+// Paging of the session list.
+const (
+	defaultSessionPage = 50
+	maxSessionPage     = 200
+	maxSessionOffset   = 100000
+)
+
+// pageArgs reads limit and offset, refusing anything malformed, negative or
+// out of bounds rather than guessing.
+func pageArgs(r *http.Request, def, max, maxOffset int) (limit, offset int, err error) {
+	limit, offset = def, 0
+	q := r.URL.Query()
+	if v, ok := q["limit"]; ok {
+		if len(v) != 1 {
+			return 0, 0, errors.New("limit")
+		}
+		n, err := strconv.Atoi(v[0])
+		if err != nil || n < 1 || n > max {
+			return 0, 0, errors.New("limit")
+		}
+		limit = n
+	}
+	if v, ok := q["offset"]; ok {
+		if len(v) != 1 {
+			return 0, 0, errors.New("offset")
+		}
+		n, err := strconv.Atoi(v[0])
+		if err != nil || n < 0 || n > maxOffset {
+			return 0, 0, errors.New("offset")
+		}
+		offset = n
+	}
+	return limit, offset, nil
+}
+
 func (m *Manager) handleListSessions(w http.ResponseWriter, r *http.Request) {
+	limit, offset, err := pageArgs(r, defaultSessionPage, maxSessionPage, maxSessionOffset)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "分页参数不合法"})
+		return
+	}
 	now := m.now()
 	m.mu.Lock()
-	out := make([]Session, 0, len(m.sessions))
+	all := make([]sessionView, 0, len(m.sessions))
 	for _, s := range m.sessions {
 		if now.After(s.Expires) {
 			continue
 		}
-		out = append(out, *s)
+		all = append(all, sessionView{ID: s.ID, Email: s.Email, Admin: s.Admin, Created: s.Created, Expires: s.Expires, IP: s.IP})
 	}
 	m.mu.Unlock()
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "sessions": out})
+	sort.Slice(all, func(i, j int) bool {
+		if !all[i].Created.Equal(all[j].Created) {
+			return all[i].Created.After(all[j].Created)
+		}
+		return all[i].ID < all[j].ID
+	})
+	page := []sessionView{}
+	if offset < len(all) {
+		page = all[offset:min(offset+limit, len(all))]
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "sessions": page, "total": len(all), "limit": limit, "offset": offset})
 }
 
 func (m *Manager) handleRevokeSession(w http.ResponseWriter, r *http.Request) {

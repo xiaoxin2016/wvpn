@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -131,10 +132,14 @@ func (f *fakeGuacd) serve(c net.Conn) {
 			}
 			send := f.send
 			f.mu.Unlock()
-			c.Write(encode("ready", "$conn-1"))
+			// guacd buffers what it sends and writes it out at once when it
+			// flushes, as one frame; so does the fake, so that whether the
+			// relay batches does not hang on how the writes are scheduled.
+			frame := encode("ready", "$conn-1")
 			for _, b := range send {
-				c.Write(b)
+				frame = append(frame, b...)
 			}
+			c.Write(frame)
 			for {
 				in, err := r.read()
 				if err != nil {
@@ -165,7 +170,7 @@ func (f *fakeGuacd) received() []*instruction {
 }
 
 var guacdArgs = []string{"VERSION_1_5_0", "hostname", "port", "domain", "username", "password", "width", "height",
-	"dpi", "security", "ignore-cert", "server-layout", "disable-copy", "disable-paste", "enable-drive", "drive-path",
+	"dpi", "security", "ignore-cert", "cert-name", "server-layout", "disable-copy", "disable-paste", "enable-drive", "drive-path",
 	"enable-printing", "recording-path", "enable-sftp", "remote-app", "static-channels", "initial-program"}
 
 func TestHandshakeSendsWhatTheGatewayDecided(t *testing.T) {
@@ -186,7 +191,7 @@ func TestHandshakeSendsWhatTheGatewayDecided(t *testing.T) {
 	want := map[string]string{
 		"VERSION_1_5_0": "VERSION_1_5_0", "hostname": "jump01.corp.test", "port": "3390", "username": "alice",
 		"password": "s3cret,;.", "domain": "CORP", "security": "nla", "server-layout": "de-de-qwertz",
-		"width": "1600", "height": "900", "dpi": "120", "ignore-cert": "",
+		"width": "1600", "height": "900", "dpi": "120", "ignore-cert": "", "cert-name": "",
 		// Text may come in, but not go out.
 		"disable-copy": "true", "disable-paste": "",
 		// Whatever else guacd offers stays off.
@@ -364,14 +369,17 @@ func newRig(t *testing.T) *rig {
 		Store:    cfg,
 		Daemon:   NewDaemon(DaemonOptions{Addr: f.ln.Addr().String()}),
 		Identity: r.id,
-		CheckDirect: func(_ context.Context, host string) error {
+		ResolveDirect: func(_ context.Context, host string) (netip.Addr, error) {
 			r.mu.Lock()
 			denied := r.deny[host]
 			r.mu.Unlock()
 			if denied {
-				return errors.New("denied by policy")
+				return netip.Addr{}, errors.New("denied by policy")
 			}
-			return nil
+			if a, err := netip.ParseAddr(host); err == nil {
+				return a, nil
+			}
+			return netip.MustParseAddr("192.0.2.10"), nil
 		},
 		Logger: log.New(logs, "", 0),
 	})
@@ -624,5 +632,65 @@ func TestTheSessionPageKnowsThePort(t *testing.T) {
 		if cfg["port"] != want {
 			t.Errorf("%s: port = %v, want %s", host, cfg["port"], want)
 		}
+	}
+}
+
+// A typed host is reached at the address the policy checked, not looked up
+// again by guacd; its certificate is still held to the name. A listed desktop
+// is reached by its name, as configured.
+func TestATypedHostIsReachedAtTheAddressItWasCheckedAt(t *testing.T) {
+	for _, tc := range []struct {
+		body                 map[string]any
+		host, port, certName string
+	}{
+		{map[string]any{"host": "app.corp.test:3390"}, "192.0.2.10", "3390", "app.corp.test"},
+		{map[string]any{"host": "192.0.2.20"}, "192.0.2.20", "3389", ""},
+		{map[string]any{"target": "fin"}, "fin.corp.test", "3389", ""},
+	} {
+		r := newRig(t)
+		r.guacd.send = [][]byte{encode("sync", "1")}
+		user := "alice@corp.test"
+		status, out := r.connect(t, user, tc.body)
+		if status != http.StatusOK {
+			t.Fatalf("%v: %d %v", tc.body, status, out)
+		}
+		ws, err := r.tunnel(t, user, out["ticket"].(string), r.srv.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		readUntil(t, ws, "sync")
+		ws.Close()
+		v := r.guacd.values()
+		if v["hostname"] != tc.host || v["port"] != tc.port || v["cert-name"] != tc.certName {
+			t.Errorf("%v: guacd was sent hostname %q port %q cert-name %q, want %q %q %q",
+				tc.body, v["hostname"], v["port"], v["cert-name"], tc.host, tc.port, tc.certName)
+		}
+	}
+}
+
+// A guacd that cannot take a certificate name still gets the checked address,
+// and the log says the certificate is checked against it.
+func TestAGuacdWithoutCertNameStillGetsTheAddress(t *testing.T) {
+	r := newRig(t)
+	var args []string
+	for _, a := range guacdArgs {
+		if a != "cert-name" {
+			args = append(args, a)
+		}
+	}
+	r.guacd.args = args
+	r.guacd.send = [][]byte{encode("sync", "1")}
+	_, out := r.connect(t, "alice@corp.test", map[string]any{"host": "app.corp.test"})
+	ws, err := r.tunnel(t, "alice@corp.test", out["ticket"].(string), r.srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readUntil(t, ws, "sync")
+	ws.Close()
+	if v := r.guacd.values(); v["hostname"] != "192.0.2.10" {
+		t.Errorf("hostname = %q", v["hostname"])
+	}
+	if !strings.Contains(r.logs.String(), "does not know cert-name") {
+		t.Errorf("no warning in the log:\n%s", r.logs)
 	}
 }

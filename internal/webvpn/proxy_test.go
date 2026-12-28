@@ -342,9 +342,17 @@ func TestProxyEnforcesSitePolicy(t *testing.T) {
 		AllowPrivate: true,
 		Site:         fakeSite{hosts: map[string]Verdict{name: VerdictDeny}},
 	}})
-	resp, _ := get(t, client, denied.URL+"/p/http/"+host+"/", nil)
+	resp, body := get(t, client, denied.URL+"/p/http/"+host+"/", nil)
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("denylisted target: %d, want 403", resp.StatusCode)
+	}
+	// The refusal says that, and not which rule or what it matched.
+	if strings.TrimSpace(body) != "目标被网关策略拒绝" {
+		t.Errorf("the refusal says more than that it is one: %q", body)
+	}
+	resp, body = get(t, client, denied.URL+"/_wv/go?url="+url.QueryEscape("http://"+host+"/"), nil)
+	if resp.StatusCode != http.StatusForbidden || strings.TrimSpace(body) != "目标被网关策略拒绝" {
+		t.Errorf("a typed denylisted target: %d %q", resp.StatusCode, body)
 	}
 
 	// Allowlist: an unlisted target is refused, a listed one still works.
@@ -352,7 +360,7 @@ func TestProxyEnforcesSitePolicy(t *testing.T) {
 		AllowPrivate: true,
 		Site:         fakeSite{allowlist: true, hosts: map[string]Verdict{name: VerdictAllow}},
 	}})
-	resp, body := get(t, client, gw.URL+"/p/http/"+host+"/", nil)
+	resp, body = get(t, client, gw.URL+"/p/http/"+host+"/", nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("allowlisted target: %d", resp.StatusCode)
 	}
