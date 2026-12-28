@@ -512,6 +512,7 @@
       <tbody id="sessions"></tbody>
     </table></div>
     <p class="empty" id="no-sessions" hidden>暂无活动会话。</p>
+    <p class="hint" id="more-sessions" hidden></p>
   </section>
 </main>
 
@@ -1047,9 +1048,11 @@
   // ---- sessions -----------------------------------------------------------
 
   async function loadSessions(){
-    const {data} = await api("/admin/api/sessions");
+    const {data} = await api("/admin/api/sessions?limit=200");
     if (!data.ok) return;
-    const list = (data.sessions || []).sort((a,b) => new Date(b.created) - new Date(a.created));
+    const list = data.sessions || [];
+    $("more-sessions").hidden = !(data.total > list.length);
+    $("more-sessions").textContent = "仅列出最新的 " + list.length + " 个，共 " + data.total + " 个。";
     const tbody = $("sessions");
     tbody.innerHTML = "";
     $("no-sessions").hidden = list.length > 0;

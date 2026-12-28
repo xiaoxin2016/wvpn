@@ -369,6 +369,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// refuseTarget turns a target away. The browser is told only that the
+// policy refused it; which rule did, and what it saw, goes to the log.
+func (h *Handler) refuseTarget(w http.ResponseWriter, host string, err error) {
+	h.log.Printf("webvpn: refused %s: %v", host, err)
+	http.Error(w, "目标被网关策略拒绝", http.StatusForbidden)
+}
+
 // serveGoto turns a URL typed into the portal into a redirect into the proxy.
 func (h *Handler) serveGoto(w http.ResponseWriter, r *http.Request) {
 	raw := r.URL.Query().Get("url")
@@ -382,7 +389,7 @@ func (h *Handler) serveGoto(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, err := h.opts.Guard.CheckTarget(target.Host, h.siteExempt(r)); err != nil {
-		http.Error(w, "目标被网关策略拒绝: "+err.Error(), http.StatusForbidden)
+		h.refuseTarget(w, target.Host, err)
 		return
 	}
 	ref := h.codecSecure(h.isSecure(r)).Encode(target)
@@ -557,7 +564,7 @@ func (h *Handler) serveProxy(w http.ResponseWriter, r *http.Request, codec Codec
 
 	check, err := h.opts.Guard.CheckTarget(target.Host, h.siteExempt(r))
 	if err != nil {
-		http.Error(w, "目标被网关策略拒绝: "+err.Error(), http.StatusForbidden)
+		h.refuseTarget(w, target.Host, err)
 		return
 	}
 	info := &reqInfo{

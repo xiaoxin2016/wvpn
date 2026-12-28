@@ -10,10 +10,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"html/template"
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
@@ -22,13 +22,14 @@ import (
 	"unicode/utf8"
 
 	"github.com/xiaoxin2016/wvpn/internal/store"
+	"github.com/xiaoxin2016/wvpn/internal/webasset"
 	"golang.org/x/net/websocket"
 )
 
 //go:embed assets/rdp.html assets/rdp.js assets/connect.js assets/guacamole-common.js
 var assets embed.FS
 
-var pageTmpl = template.Must(template.ParseFS(assets, "assets/rdp.html"))
+var pageTmpl = webasset.MustTemplate(assets, "assets/rdp.html")
 
 // Identity says who a request is from.
 type Identity interface {
@@ -43,12 +44,14 @@ type Options struct {
 	// CheckTarget applies the operator's command-line host policy to a
 	// listed desktop before guacd is asked to connect to it.
 	CheckTarget func(ctx context.Context, host string) error
-	// CheckDirect applies the whole access policy — the console's site rules,
-	// the command-line lists and the internal-address guard, on the resolved
-	// addresses too — to a host a user typed.
-	CheckDirect func(ctx context.Context, host string) error
-	ClientIP    func(*http.Request) string
-	Logger      *log.Logger
+	// ResolveDirect applies the whole access policy — the console's site
+	// rules, the command-line lists and the internal-address guard, on every
+	// address the name resolves to — to a host a user typed, and returns the
+	// address to connect to. guacd is given that address, never the name, so
+	// a name that resolves elsewhere a moment later cannot take it there.
+	ResolveDirect func(ctx context.Context, host string) (netip.Addr, error)
+	ClientIP      func(*http.Request) string
+	Logger        *log.Logger
 }
 
 // Handler serves the remote desktop pages and the tunnel behind them.
@@ -105,18 +108,69 @@ func New(o Options) *Handler {
 	return h
 }
 
+// Access is who may use a route.
+type Access string
+
+const (
+	// AccessSession routes need a signed-in account.
+	AccessSession Access = "session"
+	// AccessAdmin routes need an administrator.
+	AccessAdmin Access = "admin"
+)
+
+// RouteInfo is one path and who may use it.
+type RouteInfo struct {
+	Pattern string
+	Access  Access
+}
+
+type route struct {
+	RouteInfo
+	h http.HandlerFunc
+}
+
+// routes is every path the handler serves. Each checks the caller itself, on
+// top of whatever wrap does; the table says what that check is.
+func (h *Handler) routes() []route {
+	ses := func(p string, fn http.HandlerFunc) route { return route{RouteInfo{p, AccessSession}, fn} }
+	return []route{
+		ses("GET /rdp/{$}", h.servePage),
+		ses("GET /rdp/api/targets", h.serveTargets),
+		ses("POST /rdp/api/connect", h.serveConnect),
+		{RouteInfo{"GET /rdp/api/status", AccessAdmin}, h.serveStatus},
+		ses("GET /rdp/tunnel", h.serveTunnel),
+		ses("GET /rdp/assets/rdp.js", h.signedIn(h.serveAsset("assets/rdp.js"))),
+		ses("GET /rdp/assets/connect.js", h.signedIn(h.serveAsset("assets/connect.js"))),
+		ses("GET /rdp/assets/guacamole-common.js", h.signedIn(h.serveGuacJS)),
+	}
+}
+
+// RouteTable lists the handler's paths and who may use each.
+func (h *Handler) RouteTable() []RouteInfo {
+	var out []RouteInfo
+	for _, r := range h.routes() {
+		out = append(out, r.RouteInfo)
+	}
+	return out
+}
+
+// signedIn serves only a signed-in caller.
+func (h *Handler) signedIn(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if _, _, ok := h.opts.Identity.User(r); !ok {
+			http.Error(w, "unauthenticated", http.StatusUnauthorized)
+			return
+		}
+		next(w, r)
+	}
+}
+
 // Routes registers the handler's paths, each wrapped by wrap: the caller
 // decides that they answer only on the gateway's own host, to signed-in users.
 func (h *Handler) Routes(mux *http.ServeMux, wrap func(http.Handler) http.Handler) {
-	route := func(pattern string, fn http.HandlerFunc) { mux.Handle(pattern, wrap(fn)) }
-	route("GET /rdp/{$}", h.servePage)
-	route("GET /rdp/api/targets", h.serveTargets)
-	route("POST /rdp/api/connect", h.serveConnect)
-	route("GET /rdp/api/status", h.serveStatus)
-	route("GET /rdp/tunnel", h.serveTunnel)
-	route("GET /rdp/assets/rdp.js", h.serveAsset("assets/rdp.js"))
-	route("GET /rdp/assets/connect.js", h.serveAsset("assets/connect.js"))
-	route("GET /rdp/assets/guacamole-common.js", h.serveGuacJS)
+	for _, r := range h.routes() {
+		mux.Handle(r.Pattern, wrap(r.h))
+	}
 }
 
 // Desktop is a target as a user sees it.
@@ -357,8 +411,8 @@ func (h *Handler) serveConnect(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "远程桌面地址不合法：" + err.Error()})
 			return
 		}
-		if h.opts.CheckDirect != nil {
-			if err := h.opts.CheckDirect(r.Context(), host); err != nil {
+		if h.opts.ResolveDirect != nil {
+			if _, err := h.opts.ResolveDirect(r.Context(), host); err != nil {
 				h.log.Printf("rdp: %s may not reach %s: %v", email, host, err)
 				writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "访问策略不允许连接这台主机"})
 				return
@@ -474,9 +528,17 @@ func (h *Handler) run(ws *websocket.Conn, r *http.Request, email string, tk *tic
 
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	if err := h.allowed(ctx, tk, email); err != nil {
+	dial, err := h.allowed(ctx, tk, email)
+	if err != nil {
 		refuse("网关策略不允许连接这台主机", statusForbidden, err.Error())
 		return
+	}
+	if dial.IsValid() {
+		p.Dial = dial.String()
+		if _, err := netip.ParseAddr(t.Host); err != nil {
+			p.CertName = t.Host
+		}
+		who += " via " + p.Dial
 	}
 	addr, err := h.opts.Daemon.Start(ctx)
 	if err != nil {
@@ -497,8 +559,13 @@ func (h *Handler) run(ws *websocket.Conn, r *http.Request, email string, tk *tic
 		refuse("无法建立远程桌面连接", statusUpstreamError, "guacd handshake: "+err.Error())
 		return
 	}
-	if len(missing) > 0 && (!t.AllowsCopy() || !t.AllowsPaste()) {
-		h.log.Printf("rdp: guacd does not know %s; the gateway alone enforces the clipboard policy", strings.Join(missing, ", "))
+	for _, m := range missing {
+		switch {
+		case m == "cert-name":
+			h.log.Printf("rdp: guacd does not know cert-name; the certificate of %s is checked against %s, not its name", t.Host, p.Dial)
+		case !t.AllowsCopy() || !t.AllowsPaste():
+			h.log.Printf("rdp: guacd does not know %s; the gateway alone enforces the clipboard policy", m)
+		}
 	}
 
 	rl := &relay{ws: ws, guacd: conn, r: gr, target: t, paste: map[string]int{}, blocked: map[string]bool{}, copying: map[string]bool{}}
@@ -539,7 +606,7 @@ func (h *Handler) run(ws *websocket.Conn, r *http.Request, email string, tk *tic
 					return
 				}
 				check, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				err := h.allowed(check, tk, email)
+				_, err := h.allowed(check, tk, email)
 				cancel()
 				if err != nil {
 					_ = rl.send(errorInstruction("您已无权使用这个远程桌面", statusForbidden))
@@ -559,27 +626,30 @@ func (h *Handler) run(ws *websocket.Conn, r *http.Request, email string, tk *tic
 
 // allowed applies the policy a connection is under, at its start and for as
 // long as it lasts.
-func (h *Handler) allowed(ctx context.Context, tk *ticket, email string) error {
+// allowed checks the ticket's desktop against the policy as it is now. For a
+// typed host it returns the address the check approved, which is what guacd
+// is to connect to.
+func (h *Handler) allowed(ctx context.Context, tk *ticket, email string) (netip.Addr, error) {
 	if tk.direct {
 		if h.opts.Store.RDPDirectSettings().Off {
-			return errors.New("typing a host has been turned off")
+			return netip.Addr{}, errors.New("typing a host has been turned off")
 		}
-		if h.opts.CheckDirect != nil {
-			return h.opts.CheckDirect(ctx, tk.target.Host)
+		if h.opts.ResolveDirect != nil {
+			return h.opts.ResolveDirect(ctx, tk.target.Host)
 		}
-		return nil
+		return netip.Addr{}, nil
 	}
 	if _, ok := h.opts.Store.RDPTarget(tk.target.ID, email); !ok {
-		return errors.New("the desktop is no longer listed for this account")
+		return netip.Addr{}, errors.New("the desktop is no longer listed for this account")
 	}
 	if h.opts.CheckTarget != nil {
-		return h.opts.CheckTarget(ctx, tk.target.Host)
+		return netip.Addr{}, h.opts.CheckTarget(ctx, tk.target.Host)
 	}
-	return nil
+	return netip.Addr{}, nil
 }
 
 func (h *Handler) serveAsset(name string) http.HandlerFunc {
-	data, _ := assets.ReadFile(name)
+	data := webasset.MustJS(assets, name)
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache")
